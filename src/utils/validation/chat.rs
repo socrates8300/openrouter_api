@@ -441,7 +441,7 @@ mod tests {
                 crate::types::chat::ChatRole::User,
                 "Hello, world!",
             )],
-            stream: None,
+            stream: false,
             response_format: None,
             tools: None,
             tool_choice: None,

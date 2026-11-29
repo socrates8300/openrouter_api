@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### 🐛 Bug Fixes
+- **`StructuredApi::generate` no longer sends an invalid `stream` value (fixes #75).** The request builder set `stream: Some(StreamingStatus::NotStarted)`, which serialized as `"stream": "notstarted"`. OpenRouter expects a JSON boolean and rejected every structured generation with `400 "stream: Invalid input"`. The field is removed from the builder; structured requests now send `"stream": false`.
+
+### ⚠️ SemVer-Relevant API Changes (Pre-1.0)
+- **`ChatCompletionRequest.stream` is now `bool` (was `Option<StreamingStatus>`).** The old enum had no variant that serialized to a valid wire value: every `Some(...)` produced `"notstarted"`, `"inprogress"`, or `"complete"`, all rejected by OpenRouter on the non-streaming path. `stream` is a request flag, not a stream state, so it is now a plain boolean matching the API contract.
+  - **Migration:** `stream: None` → `stream: false` (or omit via `..Default::default()`); `stream: Some(...)` → the matching `bool`. The default is `false`.
+  - **Behavior change:** the field is always serialized, so non-streaming requests now explicitly send `"stream": false`, which OpenRouter accepts.
+  - `chat_completion_stream` is unchanged: it already overrode the serialized body with `"stream": true`.
+  - The `StreamingStatus` enum itself is unchanged and still used by response-side fields such as `GenerationStats.streamed`.
+  - Regression tests (wiremock): structured generate sends boolean `false`; `chat_completion` sends boolean `true`/`false` matching the request flag.
+
 ## [0.7.1] - 2026-08-12
 
 ### 🐛 Bug Fixes
