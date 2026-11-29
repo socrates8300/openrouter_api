@@ -1,6 +1,5 @@
 use crate::models::tool::{ToolCall, ToolCallChunk};
 use crate::types::ids::ToolCallId;
-use crate::types::status::StreamingStatus;
 use serde::de::Error as DeError;
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -589,8 +588,7 @@ pub struct ChatCompletionRequest {
     /// The list of messages.
     pub messages: Vec<Message>,
     /// Whether the response should be streamed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stream: Option<StreamingStatus>,
+    pub stream: bool,
     /// (Optional) Response format for structured outputs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_format: Option<crate::api::request::ResponseFormatConfig>,

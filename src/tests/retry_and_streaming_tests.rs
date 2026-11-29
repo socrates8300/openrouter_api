@@ -587,7 +587,7 @@ mod tests {
         let request = ChatCompletionRequest {
             model: "openai/gpt-4".to_string(),
             messages: vec![Message::text(crate::types::chat::ChatRole::User, "hi")],
-            stream: None,
+            stream: false,
             response_format: None,
             tools: None,
             tool_choice: None,
@@ -669,7 +669,7 @@ mod tests {
         let request = ChatCompletionRequest {
             model: "".to_string(), // invalid — no slash
             messages: vec![Message::text(crate::types::chat::ChatRole::User, "hi")],
-            stream: None,
+            stream: false,
             response_format: None,
             tools: None,
             tool_choice: None,

@@ -45,7 +45,7 @@ mod tests {
                 ChatRole::User,
                 "What is a phantom type in Rust?",
             )],
-            stream: None,
+            stream: false,
             response_format: None,
             tools: None,
             tool_choice: None,
@@ -371,7 +371,7 @@ mod tests {
                 ChatRole::User,
                 "Hello with provider preferences!",
             )],
-            stream: None,
+            stream: false,
             response_format: None,
             tools: None,
             tool_choice: None,
@@ -1335,7 +1335,7 @@ mod tests {
         let default_request = ChatCompletionRequest::default();
         assert_eq!(default_request.model, "");
         assert_eq!(default_request.messages.len(), 0);
-        assert_eq!(default_request.stream, None);
+        assert!(!default_request.stream);
         assert_eq!(default_request.response_format, None);
         assert_eq!(default_request.tools, None);
         assert_eq!(default_request.tool_choice, None);
@@ -1388,7 +1388,7 @@ mod tests {
         assert_eq!(request_with_default.messages[0].tool_calls, None);
 
         // Verify all optional fields are None
-        assert_eq!(request_with_default.stream, None);
+        assert!(!request_with_default.stream);
         assert_eq!(request_with_default.response_format, None);
         assert_eq!(request_with_default.tools, None);
         assert_eq!(request_with_default.tool_choice, None);
@@ -1646,5 +1646,205 @@ mod tests {
         assert!(usage.cost.is_none());
 
         Ok(())
+    }
+
+    // =========================================================================
+    // Regression for issue #75: the request `stream` flag must be a JSON boolean
+    // =========================================================================
+
+    #[tokio::test]
+    async fn structured_generate_sends_stream_false_when_generating() {
+        use crate::api::structured::StructuredApi;
+        use crate::client::{ClientConfig, RetryConfig, SecureApiKey};
+        use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(matchers::method("POST"))
+            .and(matchers::path("/api/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "gen-structured-75",
+                "choices": [{
+                    "message": { "role": "assistant", "content": "{}" },
+                    "finish_reason": "stop",
+                    "native_finish_reason": "stop"
+                }],
+                "created": 1234567890,
+                "model": "openrouter/free",
+                "object": "chat.completion",
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 2,
+                    "total_tokens": 12
+                }
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let config = ClientConfig {
+            api_key: Some(SecureApiKey::new("sk-test123456789012345678901234567890").unwrap()),
+            base_url: Url::parse(&format!("{}/api/v1/", mock_server.uri())).unwrap(),
+            timeout: std::time::Duration::from_secs(10),
+            http_referer: None,
+            site_title: None,
+            user_id: None,
+            retry_config: RetryConfig::default(),
+            max_response_bytes: 10 * 1024 * 1024,
+        };
+        let api = StructuredApi::new(reqwest::Client::new(), &config).unwrap();
+
+        let schema = JsonSchemaConfig {
+            name: "structured_output".to_string(),
+            strict: false,
+            schema: JsonSchemaDefinition {
+                schema_type: "object".to_string(),
+                properties: serde_json::Map::new(),
+                required: None,
+                additional_properties: None,
+            },
+        };
+        let messages = vec![Message::text(
+            ChatRole::User,
+            "Return an empty JSON object, according to the provided schema.",
+        )];
+
+        #[derive(serde::Deserialize)]
+        struct Empty {}
+
+        let _: Empty = api
+            .generate("openrouter/free", messages, schema)
+            .await
+            .expect("structured generate should succeed against the mock");
+
+        let received = mock_server
+            .received_requests()
+            .await
+            .expect("recorded requests");
+        assert_eq!(received.len(), 1);
+        let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+        assert_eq!(
+            body["stream"],
+            json!(false),
+            "issue #75: stream must be a JSON boolean, got: {}",
+            body["stream"]
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_completion_sends_stream_true_when_request_sets_true() {
+        use crate::api::chat::ChatApi;
+        use crate::client::{ClientConfig, RetryConfig, SecureApiKey};
+        use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(matchers::method("POST"))
+            .and(matchers::path("/api/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "gen-stream-true",
+                "choices": [{
+                    "message": { "role": "assistant", "content": "ok" },
+                    "finish_reason": "stop"
+                }],
+                "created": 1234567890,
+                "model": "openai/gpt-4o",
+                "object": "chat.completion"
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let config = ClientConfig {
+            api_key: Some(SecureApiKey::new("sk-test123456789012345678901234567890").unwrap()),
+            base_url: Url::parse(&format!("{}/api/v1/", mock_server.uri())).unwrap(),
+            timeout: std::time::Duration::from_secs(10),
+            http_referer: None,
+            site_title: None,
+            user_id: None,
+            retry_config: RetryConfig::default(),
+            max_response_bytes: 10 * 1024 * 1024,
+        };
+        let api = ChatApi::new(reqwest::Client::new(), &config).unwrap();
+
+        let request = ChatCompletionRequest {
+            model: "openai/gpt-4o".to_string(),
+            messages: vec![Message::text(ChatRole::User, "hi")],
+            stream: true,
+            ..Default::default()
+        };
+        api.chat_completion(request)
+            .await
+            .expect("chat completion should succeed against the mock");
+
+        let received = mock_server
+            .received_requests()
+            .await
+            .expect("recorded requests");
+        assert_eq!(received.len(), 1);
+        let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+        assert_eq!(
+            body["stream"],
+            json!(true),
+            "stream: true must serialize as JSON boolean true, got: {}",
+            body["stream"]
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_completion_sends_stream_false_when_request_sets_false() {
+        use crate::api::chat::ChatApi;
+        use crate::client::{ClientConfig, RetryConfig, SecureApiKey};
+        use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(matchers::method("POST"))
+            .and(matchers::path("/api/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "gen-stream-false",
+                "choices": [{
+                    "message": { "role": "assistant", "content": "ok" },
+                    "finish_reason": "stop"
+                }],
+                "created": 1234567890,
+                "model": "openai/gpt-4o",
+                "object": "chat.completion"
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let config = ClientConfig {
+            api_key: Some(SecureApiKey::new("sk-test123456789012345678901234567890").unwrap()),
+            base_url: Url::parse(&format!("{}/api/v1/", mock_server.uri())).unwrap(),
+            timeout: std::time::Duration::from_secs(10),
+            http_referer: None,
+            site_title: None,
+            user_id: None,
+            retry_config: RetryConfig::default(),
+            max_response_bytes: 10 * 1024 * 1024,
+        };
+        let api = ChatApi::new(reqwest::Client::new(), &config).unwrap();
+
+        let request = ChatCompletionRequest {
+            model: "openai/gpt-4o".to_string(),
+            messages: vec![Message::text(ChatRole::User, "hi")],
+            stream: false,
+            ..Default::default()
+        };
+        api.chat_completion(request)
+            .await
+            .expect("chat completion should succeed against the mock");
+
+        let received = mock_server
+            .received_requests()
+            .await
+            .expect("recorded requests");
+        assert_eq!(received.len(), 1);
+        let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+        assert_eq!(
+            body["stream"],
+            json!(false),
+            "stream: false must serialize as JSON boolean false, got: {}",
+            body["stream"]
+        );
     }
 }

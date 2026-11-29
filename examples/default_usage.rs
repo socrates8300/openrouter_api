@@ -18,7 +18,7 @@ fn main() {
             reasoning: None,
             reasoning_details: None,
         }],
-        stream: None,
+        stream: false,
         response_format: None,
         tools: None,
         tool_choice: None,
