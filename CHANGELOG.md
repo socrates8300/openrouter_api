@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### 🛡️ Security / Dependency Updates
+- **`reqwest 0.12 → 0.13` (#72).** Feature mapping updated for the renamed TLS features: `rustls-tls` → `rustls`, and the now-opt-in `query` feature is enabled (the client uses `.query()`). Two upstream behavior changes ride along:
+  - The rustls crypto provider is now **aws-lc-rs** (was ring). Building with `tls-rustls` now needs a C toolchain and CMake.
+  - Certificate roots now come from the **platform verifier** (system trust store) instead of bundled webpki-roots. Minimal containers without a system CA store must install one or pass custom roots.
+  - Library MSRV stays 1.85. Note: `serial_test` 4.0.1 itself needs Rust 1.93.1, so running the full test suite on 1.85 requires pinning `serial_test` to 4.0.0 (MSRV 1.71).
+- **Dev: `serial_test 3.5 → 4.0` (#73).** Dev-dependency only; no downstream impact.
+- **GitHub Actions pins bumped (#68–#71):** `actions/checkout` v4 → v7, `actions/cache` v4 → v6, `codecov/codecov-action` v4 → v7, `softprops/action-gh-release` v2 → v3.
+
+### 🔧 Internal Improvements
+- **`test_providers_api_network_error` is now deterministic.** Its fake domain (`invalid-url-that-does-not-exist.com`) got registered and parked, returning a real 503 instead of a DNS failure. The test now targets a closed loopback port (`https://127.0.0.1:1/`) for a guaranteed connection-refused. The failure reproduced on pre-bump `main`, so it was environmental, not a regression.
+
 ### 🐛 Bug Fixes
 - **`StructuredApi::generate` no longer sends an invalid `stream` value (fixes #75).** The request builder set `stream: Some(StreamingStatus::NotStarted)`, which serialized as `"stream": "notstarted"`. OpenRouter expects a JSON boolean and rejected every structured generation with `400 "stream: Invalid input"`. The field is removed from the builder; structured requests now send `"stream": false`.
 

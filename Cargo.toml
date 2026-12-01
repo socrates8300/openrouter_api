@@ -19,8 +19,9 @@ categories = ["api-bindings", "asynchronous"]
 [dependencies]
 reqwest = { version = "0.13", default-features = false, features = [
   "json",
-  "rustls-tls",
+  "rustls",
   "stream",
+  "query",
 ] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -58,7 +59,7 @@ default = ["tls-rustls"]
 # fails the build. Use one TLS feature at a time, e.g.
 #   cargo test --features tls-rustls,tracing,allow-http
 #   cargo test --no-default-features --features tls-native-tls
-tls-rustls = ["reqwest/rustls-tls"]
+tls-rustls = ["reqwest/rustls"]
 tls-native-tls = ["reqwest/native-tls"]
 # Legacy aliases for compatibility (deprecated)
 rustls = ["tls-rustls"]

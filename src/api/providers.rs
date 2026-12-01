@@ -433,8 +433,9 @@ mod tests {
     async fn test_providers_api_network_error() {
         let config = ClientConfig {
             api_key: Some(SecureApiKey::new("sk-test123456789012345678901234567890").unwrap()),
-            base_url: url::Url::parse("https://invalid-url-that-does-not-exist.com/api/v1/")
-                .unwrap(),
+            // Port 1 on loopback is closed: deterministic connection-refused.
+            // A real-looking domain once parked and returned 503, breaking this test.
+            base_url: url::Url::parse("https://127.0.0.1:1/api/v1/").unwrap(),
             timeout: std::time::Duration::from_secs(1),
             http_referer: None,
             site_title: None,
