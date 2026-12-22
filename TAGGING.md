@@ -35,13 +35,17 @@ grep '^version' Cargo.toml
 # 3. Tag.
 git tag -a v0.5.2 -m "release v0.5.2"
 
-# 4. Push the tag. This triggers .github/workflows/release.yml,
-#    which runs the test matrix, `cargo publish --dry-run`, then
-#    `cargo publish`, then opens a GitHub Release.
+# 4. Run the local quality gate, then publish manually.
+#    (GitHub Actions workflows were removed; nothing fires on push.)
+./scripts/pre_quality.sh
+cargo publish --dry-run
+cargo publish
+
+# 5. Push the tag.
 git push origin v0.5.2
 ```
 
-If the publish workflow fails, fix the issue on `main`, **delete the tag**
+If the publish fails, fix the issue on `main`, **delete the tag**
 locally and remotely (`git tag -d v0.5.2 && git push --delete origin v0.5.2`),
 then re-tag the new HEAD. Do not amend a published tag.
 
@@ -85,7 +89,6 @@ backfilled with confidence — the CHANGELOG dates them both 2025-11-30
 but no commit message clearly maps to either. Recommend skipping
 those two unless you can corroborate against crates.io history.
 
-**Backfilled tags will not retroactively trigger** the release workflow
-(`release.yml`) because the relevant commits already exist; only newly
-pushed tags fire the workflow. That is desirable here — we don't want
-to re-publish historical versions to crates.io.
+**Backfilled tags trigger nothing** — publishing is manual (see the
+runbook above), so pushing historical tags cannot re-publish old
+versions to crates.io.

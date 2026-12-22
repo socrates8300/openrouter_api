@@ -28,6 +28,7 @@
 - **`ProviderPreferences` gains `zdr: Option<bool>`**; the Rust field `allow` serializes as `only`.
 
 ### 🔧 Internal Improvements
+- **GitHub Actions removed** (`ci.yml`, `release.yml`): Actions are banned for this project. The local gate `scripts/pre_quality.sh` replaces CI; releases are published manually per `TAGGING.md`. Dependabot keeps cargo updates only.
 - **README examples compile as doctests** (`#[doc = include_str!("../README.md")]` under `cfg(doctest)`); broken analytics/providers/models/MCP examples rewritten against the real API.
 - **MSRV check documented for local use**: re-resolve with `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +1.85.0 update`, then `cargo +1.85.0 check` (verified passing; the committed lockfile targets stable and must be restored afterwards).
 - Removed four empty unused files in `src/models/`.

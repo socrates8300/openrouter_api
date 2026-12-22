@@ -42,7 +42,7 @@ cargo install cargo-outdated --locked
 # Detect unused dependencies (used during monthly maintenance review)
 cargo install cargo-machete --locked
 
-# Coverage measurement (used by ci.yml coverage job)
+# Coverage measurement (local; run before releases if desired)
 cargo install cargo-llvm-cov --locked
 ```
 
