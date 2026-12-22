@@ -5,7 +5,7 @@ use crate::types::chat::{
     MessageContent,
 };
 use crate::utils::{
-    retry::execute_with_retry_builder, retry::handle_response_json,
+    retry::execute_with_retry_builder, retry::handle_response_json_bounded,
     retry::operations::CHAT_COMPLETION, security::create_safe_error_message, validation,
 };
 use async_stream::try_stream;
@@ -15,8 +15,8 @@ use futures::TryStreamExt;
 use reqwest::Client;
 use serde_json;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use tokio::io::AsyncReadExt;
 use tokio_util::codec::{FramedRead, LinesCodec};
 use tokio_util::io::StreamReader;
 
@@ -31,13 +31,12 @@ pub struct ChatApi {
 }
 
 impl ChatApi {
-    /// Creates a new ChatApi with the given reqwest client and configuration.
+    /// Uses the supplied transport for both ordinary requests and streams.
+    /// Any total timeout configured on that transport also applies to streams.
     #[must_use = "returns an API client that should be used for chat operations"]
     pub fn new(client: Client, config: &crate::client::ClientConfig) -> Result<Self> {
-        Ok(Self {
-            client,
-            config: config.to_api_config()?,
-        })
+        let config = config.to_api_config_with_stream_client(client.clone())?;
+        Ok(Self { client, config })
     }
 
     /// Sends a chat completion request and returns a complete ChatCompletionResponse.
@@ -78,12 +77,13 @@ impl ChatApi {
             .await?;
 
         // Handle response with consistent error parsing
-        let chat_response: ChatCompletionResponse = handle_response_json::<ChatCompletionResponse>(
-            response,
-            CHAT_COMPLETION,
-            self.config.max_response_bytes,
-        )
-        .await?;
+        let chat_response: ChatCompletionResponse =
+            handle_response_json_bounded::<ChatCompletionResponse>(
+                response,
+                CHAT_COMPLETION,
+                self.config.max_response_bytes,
+            )
+            .await?;
 
         // Validate any tool calls in the response
         for choice in &chat_response.choices {
@@ -129,8 +129,6 @@ impl ChatApi {
             return Box::pin(futures::stream::once(async { Err(e) }));
         }
 
-        let chunk_count = AtomicUsize::new(0);
-
         // Build the URL for the chat completions endpoint.
         let url = match self.config.base_url.join("chat/completions") {
             Ok(url) => url,
@@ -145,32 +143,15 @@ impl ChatApi {
             }
         };
 
-        // Serialize the request with streaming enabled.
-        let mut req_body = match serde_json::to_value(&request) {
-            Ok(body) => body,
-            Err(e) => {
-                return Box::pin(futures::stream::once(async move {
-                    Err(Error::ApiError {
-                        code: 500,
-                        message: format!("Request serialization error: {e}"),
-                        metadata: None,
-                    })
-                }));
-            }
-        };
-        req_body["stream"] = serde_json::Value::Bool(true);
-
+        request.stream = true;
         let stream = try_stream! {
-            // The streaming client has no total timeout: it would cut off
-            // healthy long streams. An idle read timeout is enforced per
-            // read below instead.
             // Bound the connect + response-headers phase.
             let response = tokio::time::timeout(
                 idle_timeout,
                 client
                     .post(url)
                     .headers((*headers).clone())
-                    .json(&req_body)
+                    .json(&request)
                     .send(),
             )
             .await
@@ -189,22 +170,27 @@ impl ChatApi {
             let response = if status.is_success() {
                 response
             } else {
-                // Reuse the shared error parsing so a 429 becomes
-                // RateLimitExceeded with the server's message, mid-stream
-                // error bodies included.
-                let body_bytes =
-                    crate::utils::retry::read_body_bounded(response, max_response_bytes)
-                        .await
-                        .unwrap_or_default();
+                let body_bytes = crate::utils::retry::read_body_with_idle_timeout(
+                    response, max_response_bytes, Some(idle_timeout),
+                ).await?;
                 let body = String::from_utf8_lossy(&body_bytes);
                 Err(Error::from_response_text(status.as_u16(), &body))?
             };
 
+            if let Some(size) = response.content_length() {
+                if size > max_response_bytes as u64 {
+                    Err(Error::ResponseTooLarge(size as usize, max_response_bytes))?;
+                }
+            }
+
             // Process the bytes stream as an asynchronous line stream.
             let byte_stream = response.bytes_stream().map_err(std::io::Error::other);
-            let stream_reader = StreamReader::new(byte_stream);
+            // Read at most one byte past the budget, even on chunked transfers.
+            let byte_limit = (max_response_bytes as u64).saturating_add(1);
+            let stream_reader = StreamReader::new(byte_stream).take(byte_limit);
             let mut lines = FramedRead::new(stream_reader, LinesCodec::new_with_max_length(MAX_LINE_LENGTH));
 
+            let mut current_chunk = 0usize;
             let mut saw_done = false;
             let mut current_event: Option<String> = None;
 
@@ -218,8 +204,11 @@ impl ChatApi {
                             "No stream data received for {idle_timeout:?}; stream may be stalled"
                         ))
                     })?;
+                if lines.get_ref().limit() == 0 {
+                    Err(Error::ResponseTooLarge(max_response_bytes.saturating_add(1), max_response_bytes))?;
+                }
                 let line_result = match next {
-                    Some(r) => r,
+                    Some(result) => result,
                     None => break,
                 };
                 let line = line_result.map_err(|e| Error::StreamingError(format!("Failed to read stream line: {e}")))?;
@@ -230,9 +219,9 @@ impl ChatApi {
                 }
 
                 // Safety check: Chunk count limit
-                let current_chunk = chunk_count.fetch_add(1, Ordering::Relaxed) + 1;
+                current_chunk += 1;
                 if current_chunk > MAX_TOTAL_CHUNKS {
-                      Err(Error::StreamingError(format!(
+                    Err(Error::StreamingError(format!(
                         "Too many chunks: {current_chunk} (max: {MAX_TOTAL_CHUNKS})"
                     )))?;
                 }
@@ -248,7 +237,7 @@ impl ChatApi {
 
                 // SSE `data:` lines, or a bare JSON message (non-SSE format).
                 let data_part = match line.strip_prefix("data:") {
-                    Some(data) => data.trim(),
+                    Some(payload) => payload.trim(),
                     None => line.trim(),
                 };
                 if data_part == "[DONE]" {
@@ -259,12 +248,9 @@ impl ChatApi {
                 // Surface error events and error payloads instead of dropping
                 // them: a cut-off stream must not look like a complete one.
                 let parsed: Option<serde_json::Value> = serde_json::from_str(data_part).ok();
-                let has_error_field = parsed
-                    .as_ref()
-                    .and_then(|v| v.get("error"))
-                    .is_some();
-                if current_event.as_deref() == Some("error") || has_error_field {
-                    Err(stream_error_from_data(data_part))?;
+                let provider_error = parsed.as_ref().and_then(|value| value.get("error"));
+                if current_event.as_deref() == Some("error") || provider_error.is_some() {
+                    Err(stream_error_from_data(data_part, provider_error))?;
                 }
                 current_event = None;
 
@@ -297,27 +283,23 @@ impl ChatApi {
 ///
 /// Handles the documented `{"error": {"message", "code"}}` shape and falls
 /// back to a redacted snippet for anything else.
-fn stream_error_from_data(data: &str) -> Error {
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(data) {
-        if let Some(err) = value.get("error") {
-            let message = err
-                .get("message")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("Unknown streaming error");
-            let code = err
-                .get("code")
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "unknown".to_string());
-            return Error::StreamingError(create_safe_error_message(
-                &format!("Provider error during streaming (code {code}): {message}"),
-                "Provider error during streaming",
-            ));
-        }
-    }
-    Error::StreamingError(create_safe_error_message(
-        &format!("Unparseable streaming error event: {data}"),
-        "Streaming error event",
-    ))
+fn stream_error_from_data(payload: &str, provider_error: Option<&serde_json::Value>) -> Error {
+    let Some(error) = provider_error else {
+        let diagnostic = format!("Unparseable streaming error event: {payload}");
+        let message = create_safe_error_message(&diagnostic, "Streaming error event");
+        return Error::StreamingError(message);
+    };
+    let message = error
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("Unknown streaming error");
+    let code = match error.get("code") {
+        Some(code) => code.to_string(),
+        None => "unknown".to_string(),
+    };
+    let diagnostic = format!("Provider error during streaming (code {code}): {message}");
+    let message = create_safe_error_message(&diagnostic, "Provider error during streaming");
+    Error::StreamingError(message)
 }
 
 impl ChatApi {

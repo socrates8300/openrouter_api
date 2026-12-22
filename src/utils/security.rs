@@ -22,6 +22,61 @@ static TOKEN_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 static CREDIT_CARD_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(?:\d{4}[-\s]?){3}\d{4}\b").unwrap());
 
+// Also cover opaque credentials that have no recognizable token prefix.
+static CREDENTIAL_FIELD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(["']?\b(?:api[_-]?key|authorization|password|secret|access[_-]?token|refresh[_-]?token|token|cookie|(?:mcp[_-]?)?session[_-]?id)["']?\s*[:=]\s*["']?)(?:bearer\s+)?[^"'\s,}]*"#).unwrap()
+});
+
+/// Sanitize nested diagnostic values while retaining non-sensitive fields and types.
+pub(crate) fn redact_metadata(
+    mut value: serde_json::Value,
+    session_id: Option<&str>,
+) -> serde_json::Value {
+    use serde_json::Value;
+    match &mut value {
+        Value::String(text) if session_id.is_some_and(|id| text.contains(id)) => {
+            *text = "***REDACTED***".into();
+        }
+        Value::String(text) => *text = redact_sensitive_content(text),
+        Value::Array(items) => {
+            for item in items {
+                *item = redact_metadata(item.take(), session_id);
+            }
+        }
+        Value::Object(fields) => {
+            for (name, item) in fields {
+                let field = name.to_ascii_lowercase().replace(['-', '_'], "");
+                if matches!(
+                    field.as_str(),
+                    "apikey"
+                        | "authorization"
+                        | "proxyauthorization"
+                        | "token"
+                        | "bearer"
+                        | "auth"
+                        | "password"
+                        | "secret"
+                        | "credential"
+                        | "key"
+                        | "privatekey"
+                        | "accesstoken"
+                        | "refreshtoken"
+                        | "sessionid"
+                        | "mcpsessionid"
+                        | "cookie"
+                        | "setcookie"
+                ) {
+                    *item = Value::String("***REDACTED***".into());
+                } else {
+                    *item = redact_metadata(item.take(), session_id);
+                }
+            }
+        }
+        _ => {}
+    }
+    value
+}
+
 /// Redacts sensitive information from response bodies and error messages
 pub fn redact_sensitive_content(content: &str) -> String {
     let mut redacted = content.to_string();
@@ -39,6 +94,10 @@ pub fn redact_sensitive_content(content: &str) -> String {
     // Redact tokens
     redacted = TOKEN_REGEX
         .replace_all(&redacted, "${1}***TOKEN***${3}")
+        .to_string();
+
+    redacted = CREDENTIAL_FIELD
+        .replace_all(&redacted, "${1}***TOKEN***")
         .to_string();
 
     // Redact potential credit card numbers
@@ -61,43 +120,6 @@ pub fn redact_sensitive_content(content: &str) -> String {
     } else {
         redacted
     }
-}
-
-/// Redacts sensitive fields from JSON-like content
-#[cfg(test)]
-pub(crate) fn redact_json_fields(content: &str) -> String {
-    let mut redacted = content.to_string();
-
-    // Common sensitive field names
-    let sensitive_fields = [
-        "api_key",
-        "apiKey",
-        "token",
-        "bearer",
-        "password",
-        "secret",
-        "auth",
-        "authorization",
-        "credential",
-        "key",
-        "private_key",
-        "access_token",
-        "refresh_token",
-        "session_id",
-        "cookie",
-    ];
-
-    for field in &sensitive_fields {
-        // Match JSON field patterns: "field": "value" or 'field': 'value'
-        let pattern = format!(r#"(['\"]{field}['\"])\s*:\s*(['\"])[^'\"]*(['\"])"#);
-        if let Ok(regex) = Regex::new(&pattern) {
-            redacted = regex
-                .replace_all(&redacted, "${1}: ${2}***REDACTED***${3}")
-                .to_string();
-        }
-    }
-
-    redacted
 }
 
 /// Creates a safe error message that redacts sensitive information
@@ -176,12 +198,11 @@ pub mod security_tests {
             "data": {"token": "abc123"}
         }"#;
 
-        let redacted = redact_json_fields(content);
-
-        assert!(redacted.contains("\"api_key\": \"***REDACTED***\""));
-        assert!(redacted.contains("\"password\": \"***REDACTED***\""));
-        assert!(redacted.contains("\"token\": \"***REDACTED***\""));
-        assert!(redacted.contains("\"model\": \"gpt-4\"")); // Non-sensitive field preserved
+        let redacted = redact_metadata(serde_json::from_str(content).unwrap(), None);
+        assert_eq!(redacted["api_key"], "***REDACTED***");
+        assert_eq!(redacted["password"], "***REDACTED***");
+        assert_eq!(redacted["data"]["token"], "***REDACTED***");
+        assert_eq!(redacted["model"], "gpt-4");
     }
 
     #[test]

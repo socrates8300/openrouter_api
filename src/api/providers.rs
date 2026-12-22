@@ -2,7 +2,7 @@ use crate::error::{Error, Result};
 use crate::types::{Provider, ProvidersResponse};
 use crate::utils::cache::Cache;
 use crate::utils::{
-    retry::execute_with_retry_builder, retry::handle_response_json,
+    retry::execute_with_retry_builder, retry::handle_response_json_bounded,
     retry::operations::GET_PROVIDERS,
 };
 use reqwest::Client;
@@ -104,7 +104,7 @@ impl ProvidersApi {
         .await?;
 
         // Handle response with consistent error parsing
-        let providers_response = handle_response_json::<ProvidersResponse>(
+        let providers_response = handle_response_json_bounded::<ProvidersResponse>(
             response,
             GET_PROVIDERS,
             self.config.max_response_bytes,

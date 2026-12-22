@@ -2,7 +2,7 @@
 use crate::error::{Error, Result};
 use crate::types::completion::{CompletionRequest, CompletionResponse};
 use crate::utils::{
-    retry::execute_with_retry_builder, retry::handle_response_json,
+    retry::execute_with_retry_builder, retry::handle_response_json_bounded,
     retry::operations::TEXT_COMPLETION, validation::validate_completion_request,
 };
 use reqwest::Client;
@@ -52,7 +52,7 @@ impl CompletionApi {
             .await?;
 
         // Handle response with consistent error parsing
-        handle_response_json::<CompletionResponse>(
+        handle_response_json_bounded::<CompletionResponse>(
             response,
             TEXT_COMPLETION,
             self.config.max_response_bytes,

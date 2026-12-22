@@ -1,7 +1,7 @@
 use crate::error::{Error, Result};
 use crate::types::credits::CreditsResponse;
 use crate::utils::retry::operations::GET_BALANCE;
-use crate::utils::{retry::execute_with_retry_builder, retry::handle_response_json};
+use crate::utils::{retry::execute_with_retry_builder, retry::handle_response_json_bounded};
 use reqwest::Client;
 
 /// API endpoint for credits management.
@@ -81,7 +81,7 @@ impl CreditsApi {
         .await?;
 
         // Handle response with consistent error parsing
-        handle_response_json::<CreditsResponse>(
+        handle_response_json_bounded::<CreditsResponse>(
             response,
             GET_BALANCE,
             self.config.max_response_bytes,

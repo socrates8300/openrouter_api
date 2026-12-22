@@ -1,6 +1,6 @@
 //! Retry utilities for HTTP requests with exponential backoff
 
-use crate::client::RetryConfig;
+use crate::client::{RetryConfig, DEFAULT_MAX_RESPONSE_BYTES};
 use crate::error::{Error, Result};
 use fastrand::Rng;
 use reqwest::{
@@ -25,9 +25,6 @@ pub mod operations {
     pub const GET_EMBEDDINGS: &str = "get_embeddings";
 }
 
-/// Cap for draining retryable error bodies (they are discarded, not parsed).
-const RETRY_BODY_DRAIN_LIMIT: usize = 1024 * 1024;
-
 /// Executes an HTTP request with retry logic using a closure for request building
 ///
 /// This version recreates the request for each retry attempt, avoiding request builder consumption.
@@ -44,175 +41,93 @@ where
     let mut backoff_ms = config.initial_backoff_ms;
     let mut rng = Rng::new();
     let start_time = Instant::now();
+    let remaining = || config.total_timeout.saturating_sub(start_time.elapsed());
+    let timed_out = || {
+        Error::TimeoutError(format!(
+            "Retry timeout exceeded for {operation_name}: {:?} limit",
+            config.total_timeout
+        ))
+    };
 
     loop {
-        // Remaining time against the overall cap.
-        let remaining = config.total_timeout.saturating_sub(start_time.elapsed());
-        if remaining.is_zero() {
-            return Err(Error::TimeoutError(format!(
-                "Retry timeout exceeded for {}: {}ms limit",
-                operation_name,
-                config.total_timeout.as_millis()
-            )));
+        if remaining().is_zero() {
+            return Err(timed_out());
         }
-
-        // Rebuild the request and inspect its method: a timed-out
-        // non-idempotent request (POST) may already have been processed and
-        // billed by the server, so it is not retried by default.
         let builder = request_builder();
-        let method = builder
-            .try_clone()
-            .and_then(|b| b.build().ok())
-            .map(|r| r.method().clone());
-        let timeout_retryable = match &method {
-            Some(m) => m.is_safe() || config.retry_post_timeouts,
-            // Body could not be cloned for inspection: assume non-idempotent.
-            None => config.retry_post_timeouts,
+        // A timed-out POST may already have been billed. Treat unknown methods as unsafe.
+        let safe_method = match builder.try_clone() {
+            Some(copy) => copy.build().is_ok_and(|request| request.method().is_safe()),
+            None => false,
+        };
+        let can_retry = retry_count < config.max_retries as usize;
+        let budget = remaining();
+        if budget.is_zero() {
+            return Err(timed_out());
+        }
+        // Expiring the outer timer exhausts the whole budget, including any backoff.
+        let result = timeout(budget, builder.send())
+            .await
+            .map_err(|_| timed_out())?;
+        let server_delay = match result {
+            Err(error) => {
+                let retry_timeout =
+                    error.is_timeout() && (safe_method || config.retry_post_timeouts);
+                if !can_retry || !(error.is_connect() || retry_timeout) {
+                    return Err(error.into());
+                }
+                None
+            }
+            Ok(response) => {
+                if !can_retry
+                    || !config
+                        .retry_on_status_codes
+                        .contains(&response.status().as_u16())
+                {
+                    return Ok(response);
+                }
+                let delay = parse_retry_after(response.headers());
+                let left = remaining();
+                if left.is_zero()
+                    || delay.is_some_and(|wait| wait > config.max_retry_interval || wait >= left)
+                {
+                    return Ok(response);
+                }
+                // Drop the response instead of waiting on a retryable server's stalled body.
+                // The caller still gets the intact response when the delay cannot fit.
+                delay
+            }
         };
 
-        // We use the remaining time as the timeout for this attempt
-        match timeout(remaining, builder.send()).await {
-            // Outer timeout (this single attempt took too long relative to global timeout)
-            Err(_) => {
-                if timeout_retryable && retry_count < config.max_retries as usize {
-                    retry_count += 1;
-
-                    // Wait with jitter, but never sleep past the remaining overall time.
-                    let sleep_ms =
-                        jittered_backoff_ms(backoff_ms, config.max_backoff_ms, &mut rng, remaining);
-                    sleep(Duration::from_millis(sleep_ms)).await;
-
-                    // Exponential step for next time.
-                    backoff_ms = next_backoff(backoff_ms, config.max_backoff_ms);
-                    continue;
-                } else {
-                    return Err(Error::TimeoutError(format!(
-                        "Request timeout for {} after {:?}{}",
-                        operation_name,
-                        config.total_timeout,
-                        if timeout_retryable {
-                            ""
-                        } else {
-                            " (not retried: a timed-out non-idempotent request may already have been processed; set RetryConfig::retry_post_timeouts to override)"
-                        }
-                    )));
-                }
+        let wait = match server_delay {
+            Some(delay) => delay,
+            None => {
+                let millis =
+                    jittered_backoff_ms(backoff_ms, config.max_backoff_ms, &mut rng, remaining());
+                backoff_ms = next_backoff(backoff_ms, config.max_backoff_ms);
+                Duration::from_millis(millis).min(config.max_retry_interval)
             }
-
-            // The send completed; now check whether it succeeded or failed with a network error.
-            Ok(Err(e)) => {
-                // Connection failures mean the request was never sent, so they
-                // are safe to retry for any method. Timeouts follow the
-                // idempotency policy above.
-                let retryable = e.is_connect() || (e.is_timeout() && timeout_retryable);
-                if retryable && retry_count < config.max_retries as usize {
-                    retry_count += 1;
-
-                    let sleep_ms =
-                        jittered_backoff_ms(backoff_ms, config.max_backoff_ms, &mut rng, remaining);
-                    sleep(Duration::from_millis(sleep_ms)).await;
-
-                    backoff_ms = next_backoff(backoff_ms, config.max_backoff_ms);
-                    continue;
-                }
-
-                // Non-retryable or out of retries.
-                return Err(e.into());
-            }
-
-            Ok(Ok(response)) => {
-                let status = response.status();
-                let status_code = status.as_u16();
-
-                // HTTP status-based retries.
-                if config.retry_on_status_codes.contains(&status_code)
-                    && retry_count < config.max_retries as usize
-                {
-                    // Parse Retry-After (delta-seconds or HTTP date), capped to 1 hour.
-                    let retry_after_ms = parse_retry_after_ms(response.headers());
-
-                    // Never retry earlier than the server asked. If Retry-After
-                    // exceeds max_retry_interval or the remaining overall time,
-                    // return the response to the caller instead of sleeping
-                    // less than requested.
-                    if let Some(ra) = retry_after_ms {
-                        let cap_ms = config.max_retry_interval.as_millis() as u64;
-                        let remaining_ms = remaining.as_millis() as u64;
-                        if ra > cap_ms || ra > remaining_ms {
-                            return Ok(response);
-                        }
-                    }
-
-                    retry_count += 1;
-
-                    // Drain the body (bounded) to free the connection for reuse.
-                    if let Err(e) = read_body_bounded(response, RETRY_BODY_DRAIN_LIMIT).await {
-                        #[cfg(feature = "tracing")]
-                        tracing::warn!(
-                            operation = operation_name,
-                            error = %e,
-                            "Failed to consume response body during retry"
-                        );
-                        #[cfg(not(feature = "tracing"))]
-                        eprintln!(
-                            "Warning: Failed to consume response body during retry for {}: {}",
-                            operation_name, e
-                        );
-                        // Continue anyway since we're retrying
-                    }
-
-                    // Decide sleep time: honor Retry-After exactly (no
-                    // downward jitter), else exponential backoff with jitter.
-                    let sleep_ms = match retry_after_ms {
-                        Some(ra) => ra,
-                        None => jittered_backoff_ms(
-                            backoff_ms,
-                            config.max_backoff_ms,
-                            &mut rng,
-                            remaining,
-                        ),
-                    };
-
-                    sleep(Duration::from_millis(sleep_ms)).await;
-
-                    // Only grow exponential backoff if we didn't use Retry-After.
-                    if retry_after_ms.is_none() {
-                        backoff_ms = next_backoff(backoff_ms, config.max_backoff_ms);
-                    }
-                    continue;
-                }
-
-                // Either success, or a non-retryable status (return as-is).
-                return Ok(response);
-            }
-        }
+        };
+        retry_count += 1;
+        #[cfg(feature = "tracing")]
+        tracing::debug!(
+            operation = operation_name,
+            retry_count,
+            ?wait,
+            "Retrying request"
+        );
+        sleep(wait).await;
     }
 }
 
-/// Robust Retry-After parsing with single assignment and 1h cap.
-/// Supports both `delta-seconds` and RFC 1123 HTTP-date.
-fn parse_retry_after_ms(headers: &HeaderMap) -> Option<u64> {
-    const MAX_SECONDS: u64 = 3600; // 1 hour cap
-
-    let value = headers.get(RETRY_AFTER)?;
-    let s = value.to_str().ok()?.trim();
-
-    // 1) delta-seconds
-    if let Ok(seconds) = s.parse::<u64>() {
-        return Some(seconds.min(MAX_SECONDS) * 1000);
+/// Preserve the server's full delay until it can be compared with both budgets.
+fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let header = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if !header.is_empty() && header.bytes().all(|byte| byte.is_ascii_digit()) {
+        // An overflowing numeric delay also means "too long to retry".
+        return Some(Duration::from_secs(header.parse().unwrap_or(u64::MAX)));
     }
-
-    // 2) HTTP date
-    if let Ok(http_date) = httpdate::parse_http_date(s) {
-        let now = SystemTime::now();
-        let dur = match http_date.duration_since(now) {
-            Ok(d) => d,
-            Err(_) => Duration::ZERO, // Past date → treat as 0
-        };
-        return Some(dur.min(Duration::from_secs(MAX_SECONDS)).as_millis() as u64);
-    }
-
-    None
+    let date = httpdate::parse_http_date(header).ok()?;
+    Some(date.duration_since(SystemTime::now()).unwrap_or_default())
 }
 
 /// Jittered backoff capped by both config.max_backoff_ms and remaining overall time.
@@ -249,17 +164,29 @@ fn next_backoff(current_ms: u64, max_backoff_ms: u64) -> u64 {
 /// Checks `Content-Length` first, then enforces the limit on the actual bytes
 /// read, so a missing or understated header cannot bypass it.
 pub(crate) async fn read_body_bounded(response: Response, max_bytes: usize) -> Result<Vec<u8>> {
+    read_body_with_idle_timeout(response, max_bytes, None).await
+}
+
+pub(crate) async fn read_body_with_idle_timeout(
+    mut response: Response,
+    max_bytes: usize,
+    idle_timeout: Option<Duration>,
+) -> Result<Vec<u8>> {
     if let Some(len) = response.content_length() {
         if len > max_bytes as u64 {
             return Err(Error::ResponseTooLarge(len as usize, max_bytes));
         }
     }
 
-    use futures::StreamExt;
-    let mut stream = response.bytes_stream();
-    let mut body: Vec<u8> = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
+    let mut body = Vec::new();
+    loop {
+        let next = match idle_timeout {
+            Some(limit) => timeout(limit, response.chunk()).await.map_err(|_| {
+                Error::TimeoutError(format!("No response data received for {limit:?}"))
+            })??,
+            None => response.chunk().await?,
+        };
+        let Some(chunk) = next else { break };
         if body.len() + chunk.len() > max_bytes {
             return Err(Error::ResponseTooLarge(body.len() + chunk.len(), max_bytes));
         }
@@ -268,9 +195,24 @@ pub(crate) async fn read_body_bounded(response: Response, max_bytes: usize) -> R
     Ok(body)
 }
 
+/// Reads a text response with the default 10 MiB limit.
+#[deprecated(note = "Use handle_response_text_bounded(response, operation_name, max_bytes)")]
+pub async fn handle_response_text(response: Response, operation_name: &str) -> Result<String> {
+    handle_response_text_bounded(response, operation_name, DEFAULT_MAX_RESPONSE_BYTES).await
+}
+
+/// Reads a JSON response with the default 10 MiB limit.
+#[deprecated(note = "Use handle_response_json_bounded(response, operation_name, max_bytes)")]
+pub async fn handle_response_json<T: serde::de::DeserializeOwned>(
+    response: Response,
+    operation_name: &str,
+) -> Result<T> {
+    handle_response_json_bounded(response, operation_name, DEFAULT_MAX_RESPONSE_BYTES).await
+}
+
 /// Handles HTTP response with consistent error parsing.
 /// `max_bytes` bounds the response body read (see `ClientConfig::max_response_bytes`).
-pub async fn handle_response_text(
+pub async fn handle_response_text_bounded(
     response: Response,
     operation_name: &str,
     max_bytes: usize,
@@ -285,10 +227,7 @@ pub async fn handle_response_text(
     })?;
 
     if !status.is_success() {
-        // Avoid `?` inside `Err(...)` which could bubble an internal parse failure
-        // instead of returning a best-effort API error. Fall back gracefully.
-        let err = Error::from_response_text(status_code, &body);
-        return Err(err);
+        return Err(Error::from_response_text(status_code, &body));
     }
 
     if body.trim().is_empty() {
@@ -304,32 +243,13 @@ pub async fn handle_response_text(
 
 /// Handles HTTP response with JSON deserialization.
 /// `max_bytes` bounds the response body read (see `ClientConfig::max_response_bytes`).
-pub async fn handle_response_json<T: serde::de::DeserializeOwned>(
+pub async fn handle_response_json_bounded<T: serde::de::DeserializeOwned>(
     response: Response,
     operation_name: &str,
     max_bytes: usize,
 ) -> Result<T> {
-    let status = response.status();
-    let status_code = status.as_u16();
-    let body_bytes = read_body_bounded(response, max_bytes).await?;
-    let body = String::from_utf8(body_bytes).map_err(|e| Error::ApiError {
-        code: status_code,
-        message: format!("Invalid UTF-8 in response body for {operation_name}: {e}"),
-        metadata: None,
-    })?;
-
-    if !status.is_success() {
-        let err = Error::from_response_text(status_code, &body);
-        return Err(err);
-    }
-
-    if body.trim().is_empty() {
-        return Err(Error::ApiError {
-            code: status_code,
-            message: format!("Empty response body for {}", operation_name),
-            metadata: None,
-        });
-    }
+    let status_code = response.status().as_u16();
+    let body = handle_response_text_bounded(response, operation_name, max_bytes).await?;
 
     // Decode JSON with a safe error message.
     serde_json::from_str::<T>(&body).map_err(|e| Error::DeserializationError {
@@ -399,7 +319,18 @@ mod tests {
     fn test_parse_retry_after_delta_seconds() {
         let mut h = HeaderMap::new();
         h.insert(RETRY_AFTER, HeaderValue::from_static("120"));
-        assert_eq!(parse_retry_after_ms(&h), Some(120_000));
+        assert_eq!(parse_retry_after(&h), Some(Duration::from_secs(120)));
+    }
+
+    #[test]
+    fn retry_after_preserves_delays_above_one_hour() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("7200"));
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(7200)));
+        let future = SystemTime::now() + Duration::from_secs(7200);
+        let date = httpdate::fmt_http_date(future);
+        headers.insert(RETRY_AFTER, HeaderValue::from_str(&date).unwrap());
+        assert!(parse_retry_after(&headers).unwrap() > Duration::from_secs(7100));
     }
 
     #[test]
@@ -408,8 +339,8 @@ mod tests {
         let future = SystemTime::now() + Duration::from_secs(5);
         let s = httpdate::fmt_http_date(future);
         h.insert(RETRY_AFTER, HeaderValue::from_str(&s).unwrap());
-        let ms = parse_retry_after_ms(&h).unwrap();
-        assert!(ms <= 5000 && ms > 0);
+        let wait = parse_retry_after(&h).unwrap();
+        assert!(wait <= Duration::from_secs(5) && !wait.is_zero());
     }
 
     #[test]
@@ -418,7 +349,7 @@ mod tests {
         let past = SystemTime::now() - Duration::from_secs(5);
         let s = httpdate::fmt_http_date(past);
         h.insert(RETRY_AFTER, HeaderValue::from_str(&s).unwrap());
-        assert_eq!(parse_retry_after_ms(&h), Some(0));
+        assert_eq!(parse_retry_after(&h), Some(Duration::ZERO));
     }
 
     #[tokio::test]

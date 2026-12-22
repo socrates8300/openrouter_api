@@ -1,7 +1,7 @@
 use crate::error::{Error, Result};
 use crate::types::embeddings::{EmbeddingInput, EmbeddingRequest, EmbeddingResponse};
 use crate::utils::retry::operations::GET_EMBEDDINGS;
-use crate::utils::{retry::execute_with_retry_builder, retry::handle_response_json};
+use crate::utils::{retry::execute_with_retry_builder, retry::handle_response_json_bounded};
 use reqwest::Client;
 
 /// API endpoint for embeddings.
@@ -87,7 +87,7 @@ impl EmbeddingsApi {
             })
             .await?;
 
-        handle_response_json::<EmbeddingResponse>(
+        handle_response_json_bounded::<EmbeddingResponse>(
             response,
             GET_EMBEDDINGS,
             self.config.max_response_bytes,

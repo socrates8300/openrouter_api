@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::utils::security::create_safe_error_message;
+use crate::utils::security::{create_safe_error_message, redact_metadata};
 
 /// OpenRouter API error details
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,15 +84,29 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
+    /// Original signed JSON-RPC code for an MCP error, independent of HTTP status.
+    pub fn rpc_code(&self) -> Option<i64> {
+        match self {
+            Self::ApiError {
+                metadata: Some(metadata),
+                ..
+            } => metadata.get("rpc_code")?.as_i64(),
+            _ => None,
+        }
+    }
+
     /// Creates an API error from a given HTTP response.
     ///
     /// The body read is bounded to 10MB (best-effort: an oversized body is
     /// treated as empty for parsing purposes).
     pub async fn from_response(response: Response) -> Self {
         let status = response.status().as_u16();
-        let bytes = crate::utils::retry::read_body_bounded(response, 10 * 1024 * 1024)
-            .await
-            .unwrap_or_default();
+        let bytes = crate::utils::retry::read_body_bounded(
+            response,
+            crate::client::DEFAULT_MAX_RESPONSE_BYTES,
+        )
+        .await
+        .unwrap_or_default();
         let text = String::from_utf8_lossy(&bytes);
         Self::from_response_text(status, &text)
     }
@@ -136,8 +150,8 @@ impl Error {
                 code: status,
                 message: create_safe_error_message(&env.error.message, "API error occurred"),
                 metadata: Some(serde_json::json!({
-                    "error_code": env.error.code,
-                    "error_metadata": env.error.metadata,
+                    "error_code": env.error.code.map(|value| redact_metadata(value, None)),
+                    "error_metadata": env.error.metadata.map(|value| redact_metadata(value, None)),
                     "response_text_length": text.len(),
                     "timestamp": chrono::Utc::now().to_rfc3339()
                 })),

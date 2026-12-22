@@ -6,7 +6,7 @@
 use crate::error::{Error, Result};
 use crate::types::analytics::{ActivityRequest, ActivityResponse};
 use crate::utils::retry::operations::GET_ACTIVITY;
-use crate::utils::{retry::execute_with_retry_builder, retry::handle_response_json};
+use crate::utils::{retry::execute_with_retry_builder, retry::handle_response_json_bounded};
 use reqwest::Client;
 
 /// API endpoint for analytics and activity data.
@@ -49,7 +49,7 @@ impl AnalyticsApi {
     ///
     ///     // Activity for a single UTC date, split per workspace.
     ///     let request = ActivityRequest::new()
-    ///         .with_date("2025-08-24")
+    ///         .with_date(chrono::Utc::now().date_naive().pred_opt().unwrap().to_string())
     ///         .with_group_by_workspace();
     ///
     ///     let response = client.analytics()?.get_activity(request).await?;
@@ -95,7 +95,7 @@ impl AnalyticsApi {
         .await?;
 
         // Handle response with consistent error parsing
-        handle_response_json::<ActivityResponse>(
+        handle_response_json_bounded::<ActivityResponse>(
             response,
             GET_ACTIVITY,
             self.config.max_response_bytes,
@@ -114,8 +114,9 @@ impl AnalyticsApi {
     /// #[tokio::main]
     /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ///     let client = OpenRouterClient::from_env()?;
+    ///     let yesterday = chrono::Utc::now().date_naive().pred_opt().unwrap();
     ///     let response = client.analytics()?
-    ///         .get_activity_by_date("2025-08-24")
+    ///         .get_activity_by_date(&yesterday.to_string())
     ///         .await?;
     ///     println!("Found {} rows", response.data.len());
     ///     Ok(())
@@ -205,14 +206,35 @@ mod tests {
         assert!(request.validate().is_ok());
     }
 
-    #[test]
-    fn test_query_values_are_not_pre_encoded() {
-        // Values must stay raw so reqwest's .query() encodes exactly once.
-        // A model slug like "openai/gpt-4o" must not become "openai%252Fgpt-4o".
-        let request = ActivityRequest::new().with_date("2025-08-24");
-        let value = serde_json::to_value(&request).unwrap();
-        assert_eq!(value["date"], "2025-08-24");
-        assert!(!value.to_string().contains("%25"));
+    #[tokio::test]
+    async fn activity_filters_reach_server_encoded_exactly_once() {
+        use crate::tests::test_helpers::TEST_API_KEY;
+        use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(matchers::method("GET"))
+            .and(matchers::path("/activity"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": []})))
+            .mount(&server)
+            .await;
+        let client =
+            crate::OpenRouterClient::from_api_key_and_url(TEST_API_KEY, server.uri()).unwrap();
+        let request = ActivityRequest::new()
+            .with_user_id("a/b+ c%")
+            .with_group_by_workspace();
+        let result = client
+            .analytics()
+            .unwrap()
+            .get_activity(request)
+            .await
+            .unwrap();
+        assert!(result.data.is_empty());
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].url.query(),
+            Some("user_id=a%2Fb%2B+c%25&group_by=workspace")
+        );
     }
 
     #[test]

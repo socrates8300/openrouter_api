@@ -124,16 +124,8 @@ impl OpenRouterClient<Unconfigured> {
     pub fn new() -> Self {
         Self {
             config: ClientConfig {
-                api_key: None,
-                // Default base URL; can be overridden with with_base_url().
-                base_url: "https://openrouter.ai/api/v1/".parse().unwrap(),
-                http_referer: None,
-                site_title: None,
-                user_id: None,
                 timeout: Duration::from_secs(30),
-                retry_config: RetryConfig::default(),
-                // Default to 10MB limit
-                max_response_bytes: 10 * 1024 * 1024,
+                ..ClientConfig::default()
             },
             http_client: None,
             _state: PhantomData,
@@ -352,10 +344,14 @@ impl OpenRouterClient<NoAuth> {
     /// Configures Model Coverage Profile for model selection and routing.
     #[must_use = "returns updated client that should be used for API calls"]
     pub fn with_model_coverage_profile(mut self, profile: PredefinedModelCoverageProfile) -> Self {
-        self.router_config = Some(RouterConfig {
-            profile,
-            provider_preferences: None,
-        });
+        if let Some(router) = &mut self.router_config {
+            router.profile = profile;
+        } else {
+            self.router_config = Some(RouterConfig {
+                profile,
+                provider_preferences: None,
+            });
+        }
         self
     }
 

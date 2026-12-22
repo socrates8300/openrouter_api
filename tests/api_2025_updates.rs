@@ -54,7 +54,7 @@ fn test_routing_shortcuts() {
 fn test_policy_controls() {
     let prefs = ProviderPreferences {
         allow: Some(vec!["OpenAI".to_string(), "Anthropic".to_string()]),
-        data_collection: Some(DataCollection::Deny), // ZDR
+        data_collection: Some(DataCollection::Deny),
         allow_fallbacks: Some(false),
         ..ProviderPreferences::default()
     };

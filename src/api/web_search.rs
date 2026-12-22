@@ -4,7 +4,7 @@ use crate::{
     types::web_search::{WebSearchRequest, WebSearchResponse},
     utils::retry::operations::WEB_SEARCH,
     utils::{
-        retry::execute_with_retry_builder, retry::handle_response_json,
+        retry::execute_with_retry_builder, retry::handle_response_json_bounded,
         validation::validate_web_search_request,
     },
 };
@@ -63,15 +63,14 @@ impl WebSearchApi {
         .await?;
 
         // Handle response with consistent error parsing
-        let search_response: WebSearchResponse = handle_response_json::<WebSearchResponse>(
+        handle_response_json_bounded::<WebSearchResponse>(
             response,
             WEB_SEARCH,
             self.config.max_response_bytes,
         )
-        .await?;
-        Ok(search_response)
+        .await
     }
 
     // Note: The handle_response method has been replaced by the centralized
-    // handle_response_json utility in utils::retry for consistency across all endpoints.
+    // handle_response_json_bounded utility in utils::retry for consistency across all endpoints.
 }

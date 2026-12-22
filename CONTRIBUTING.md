@@ -14,15 +14,20 @@ Thank you for your interest in contributing to the OpenRouter API Rust client li
 
 ### Prerequisites
 
-- Rust 1.85 or later (the MSRV, declared via `rust-version` in `Cargo.toml`)
-- To check the MSRV locally, re-resolve with the fallback resolver so
-  dev-dependencies stay on MSRV-compatible versions, then check. The
-  committed lockfile targets stable, so restore it afterwards:
+- Rust 1.85 is the minimum supported version for the library. Use stable Rust for the full test suite.
+  The test dependency `serial_test` 4.0.1 requires Rust 1.93.1.
+- Git ignores this library’s `Cargo.lock`. Cargo resolves dependencies locally.
+  Check the last commit on Rust 1.85 in a temporary copy to preserve your local dependency versions.
+  The fallback resolver prefers compatible versions.
+
   ```bash
-  cp Cargo.lock /tmp/Cargo.lock.stable
-  CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +1.85.0 update
-  CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +1.85.0 check
-  cp /tmp/Cargo.lock.stable Cargo.lock
+  check_dir=$(mktemp -d)
+  git archive HEAD | tar -x -C "$check_dir"
+  (
+    cd "$check_dir" || exit 1
+    export CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback
+    cargo +1.85.0 update && cargo +1.85.0 check --locked
+  )
   ```
 - `cargo` package manager
 - Git

@@ -1,7 +1,7 @@
 use crate::error::{Error, Result};
 use crate::types::models::{ModelsRequest, ModelsResponse};
 use crate::utils::retry::operations::LIST_MODELS;
-use crate::utils::{retry::execute_with_retry_builder, retry::handle_response_json};
+use crate::utils::{retry::execute_with_retry_builder, retry::handle_response_json_bounded};
 use reqwest::Client;
 
 /// API endpoint for model management.
@@ -50,7 +50,7 @@ impl ModelsApi {
         .await?;
 
         // Handle response with consistent error parsing
-        handle_response_json::<ModelsResponse>(
+        handle_response_json_bounded::<ModelsResponse>(
             response,
             LIST_MODELS,
             self.config.max_response_bytes,

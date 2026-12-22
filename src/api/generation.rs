@@ -1,7 +1,7 @@
 use crate::error::{Error, Result};
 use crate::types::generation::GenerationResponse;
 use crate::utils::{
-    retry::execute_with_retry_builder, retry::handle_response_json,
+    retry::execute_with_retry_builder, retry::handle_response_json_bounded,
     retry::operations::GET_GENERATION,
 };
 use reqwest::Client;
@@ -117,7 +117,7 @@ impl GenerationApi {
             .await?;
 
         // Handle response with consistent error parsing
-        handle_response_json::<GenerationResponse>(
+        handle_response_json_bounded::<GenerationResponse>(
             response,
             GET_GENERATION,
             self.config.max_response_bytes,

@@ -76,9 +76,8 @@ impl ActivityItem {
     /// Total tokens (prompt + completion), when both are reported.
     pub fn total_tokens(&self) -> Option<u64> {
         match (self.prompt_tokens, self.completion_tokens) {
-            (Some(p), Some(c)) => Some(p + c),
-            (Some(p), None) => Some(p),
-            (None, Some(c)) => Some(c),
+            (Some(prompt), Some(completion)) => Some(prompt + completion),
+            (Some(tokens), None) | (None, Some(tokens)) => Some(tokens),
             (None, None) => None,
         }
     }
@@ -191,35 +190,41 @@ pub struct ActivityResponse {
 impl ActivityResponse {
     /// Total OpenRouter credit cost (USD) across all rows.
     pub fn total_cost(&self) -> f64 {
-        self.data.iter().filter_map(|d| d.usage).sum()
+        self.data.iter().filter_map(|item| item.usage).sum()
     }
 
     /// Total BYOK (external) cost (USD) across all rows.
     pub fn total_byok_cost(&self) -> f64 {
         self.data
             .iter()
-            .filter_map(|d| d.byok_usage_inference)
+            .filter_map(|item| item.byok_usage_inference)
             .sum()
     }
 
     /// Total requests across all rows.
     pub fn total_requests(&self) -> u64 {
-        self.data.iter().filter_map(|d| d.requests).sum()
+        self.data.iter().filter_map(|item| item.requests).sum()
     }
 
     /// Total tokens (prompt + completion) across all rows.
     pub fn total_tokens(&self) -> u64 {
-        self.data.iter().filter_map(|d| d.total_tokens()).sum()
+        self.data
+            .iter()
+            .filter_map(|item| item.total_tokens())
+            .sum()
     }
 
     /// Total prompt tokens across all rows.
     pub fn total_prompt_tokens(&self) -> u64 {
-        self.data.iter().filter_map(|d| d.prompt_tokens).sum()
+        self.data.iter().filter_map(|item| item.prompt_tokens).sum()
     }
 
     /// Total completion tokens across all rows.
     pub fn total_completion_tokens(&self) -> u64 {
-        self.data.iter().filter_map(|d| d.completion_tokens).sum()
+        self.data
+            .iter()
+            .filter_map(|item| item.completion_tokens)
+            .sum()
     }
 
     /// Average cost per request, when requests and cost are reported.
@@ -265,14 +270,18 @@ impl ActivityResponse {
 
     /// Usage statistics for a specific model slug.
     pub fn model_stats(&self, model: &str) -> ModelUsageStats {
-        let rows: Vec<&ActivityItem> = self.data.iter().filter(|d| d.model == model).collect();
-        let request_count: u64 = rows.iter().filter_map(|d| d.requests).sum();
-        let total_cost: f64 = rows.iter().filter_map(|d| d.usage).sum();
+        let rows: Vec<&ActivityItem> = self
+            .data
+            .iter()
+            .filter(|item| item.model == model)
+            .collect();
+        let request_count: u64 = rows.iter().filter_map(|item| item.requests).sum();
+        let total_cost: f64 = rows.iter().filter_map(|item| item.usage).sum();
         ModelUsageStats {
             model: model.to_string(),
             request_count,
             total_cost,
-            total_tokens: rows.iter().filter_map(|d| d.total_tokens()).sum(),
+            total_tokens: rows.iter().filter_map(|item| item.total_tokens()).sum(),
             average_cost_per_request: if request_count == 0 {
                 None
             } else {
@@ -286,15 +295,15 @@ impl ActivityResponse {
         let rows: Vec<&ActivityItem> = self
             .data
             .iter()
-            .filter(|d| d.provider_name.as_deref() == Some(provider))
+            .filter(|item| item.provider_name.as_deref() == Some(provider))
             .collect();
-        let request_count: u64 = rows.iter().filter_map(|d| d.requests).sum();
-        let total_cost: f64 = rows.iter().filter_map(|d| d.usage).sum();
+        let request_count: u64 = rows.iter().filter_map(|item| item.requests).sum();
+        let total_cost: f64 = rows.iter().filter_map(|item| item.usage).sum();
         ProviderUsageStats {
             provider: provider.to_string(),
             request_count,
             total_cost,
-            total_tokens: rows.iter().filter_map(|d| d.total_tokens()).sum(),
+            total_tokens: rows.iter().filter_map(|item| item.total_tokens()).sum(),
             average_cost_per_request: if request_count == 0 {
                 None
             } else {

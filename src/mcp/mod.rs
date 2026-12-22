@@ -6,6 +6,7 @@
 //! <https://modelcontextprotocol.io/>
 
 pub mod client;
+mod response;
 pub mod types;
 
 pub use types::McpConfig;

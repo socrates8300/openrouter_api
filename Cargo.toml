@@ -2,15 +2,10 @@
 name = "openrouter_api"
 version = "0.7.1"
 edition = "2021"
-# MSRV: enforced here and checked locally with the fallback resolver, which
-# keeps the dev-dependency graph (wiremock, icu_*, uuid, ...) on versions
-# compatible with the MSRV. The committed lockfile targets stable, so
-# re-resolve first (and restore the lockfile afterwards):
+# The library supports Rust 1.85. Use stable Rust for tests and development tools.
+# Git ignores Cargo.lock. Run this check in a temporary copy (see CONTRIBUTING.md).
 #   CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +1.85.0 update
-#   CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +1.85.0 check
-# The floor is set by dev-dependencies (wiremock 0.6 and the edition-2024
-# crate graph); see docs/tuneup-log.md. Cargo < 1.85 cannot even parse this
-# Cargo.toml's resolved dependency graph.
+#   CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +1.85.0 check --locked
 rust-version = "1.85"
 authors = ["James Ray<openrouter.aea1p@passmail.net>"]
 description = "A Rust client library for the OpenRouter API"
@@ -42,7 +37,6 @@ uuid = { version = "1.16.0", features = ["v4"] }
 zeroize = { version = "1.8", features = ["derive"] }
 regex = "1.11"
 chrono = { version = "0.4", features = ["serde"] }
-urlencoding = "2.1"
 httpdate = "1.0"
 tracing = { version = "0.1", optional = true }
 

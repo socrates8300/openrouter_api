@@ -7,39 +7,66 @@
 //! Both `application/json` and `text/event-stream` responses are accepted.
 //! Remote servers must use HTTPS (localhost is exempt for development).
 //!
-//! Limitation: server-initiated requests (sampling, elicitation, roots
-//! listing) require the standalone GET SSE channel and are not supported;
-//! this client covers the client-initiated request flow.
+//! Server-initiated requests (sampling, elicitation and roots listing) are unsupported.
+//! Redirects are disabled to keep session headers and request bodies on the configured origin.
 
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use url::Url;
 
+use super::response::read_rpc;
 use crate::error::{Error, Result};
 use crate::mcp::types::*;
-use crate::utils::security::create_safe_error_message;
+use crate::utils::retry::read_body_bounded;
+use crate::utils::security::{create_safe_error_message, redact_metadata};
 
 /// Negotiated session state established by `initialize`.
-#[derive(Debug, Clone)]
 struct Session {
+    params: InitializeParams,
     capabilities: ServerCapabilities,
     protocol_version: String,
-    session_id: Option<String>,
+    session_id: Option<reqwest::header::HeaderValue>,
+}
+
+impl Session {
+    fn id(&self) -> Option<&str> {
+        self.session_id.as_ref()?.to_str().ok()
+    }
 }
 
 /// MCP client for connecting to and interacting with MCP servers.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MCPClient {
     /// The HTTP client for making requests
     client: reqwest::Client,
     /// The base URL of the MCP server
     server_url: Url,
     /// Session state once initialized
-    session: Arc<Mutex<Option<Session>>>,
+    session: Arc<Mutex<Option<Arc<Session>>>>,
+    /// Serialize handshakes without locking normal requests during network I/O.
+    handshake: Arc<Mutex<()>>,
     /// Client configuration for security and performance
     config: McpConfig,
     /// Semaphore for limiting concurrent requests
     semaphore: Arc<tokio::sync::Semaphore>,
+}
+
+// Session identifiers are opaque. A server may echo one without a recognizable prefix.
+fn safe_diagnostic(text: &str, fallback: &str, session: Option<&Session>) -> String {
+    let id = session.and_then(Session::id);
+    if id.is_some_and(|id| text.contains(id)) {
+        return fallback.to_owned();
+    }
+    create_safe_error_message(text, fallback)
+}
+
+impl std::fmt::Debug for MCPClient {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MCPClient")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MCPClient {
@@ -57,7 +84,12 @@ impl MCPClient {
             .map_err(|e| Error::ConfigError(format!("Invalid server URL: {e}")))?;
         crate::utils::https::enforce_https(&server_url)?;
 
+        if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&config.max_concurrent_requests) {
+            return Err(Error::ConfigError("Invalid MCP concurrency limit".into()));
+        }
+
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(config.request_timeout)
             .build()
             .map_err(|e| Error::ConfigError(format!("Failed to create HTTP client: {e}")))?;
@@ -66,14 +98,10 @@ impl MCPClient {
             client,
             server_url,
             session: Arc::new(Mutex::new(None)),
+            handshake: Arc::new(Mutex::new(())),
             config: config.clone(),
             semaphore: Arc::new(tokio::sync::Semaphore::new(config.max_concurrent_requests)),
         })
-    }
-
-    /// Generate a unique request ID
-    fn generate_id() -> String {
-        uuid::Uuid::new_v4().to_string()
     }
 
     /// Initialize the connection to the MCP server.
@@ -86,18 +114,20 @@ impl MCPClient {
         client_info: Implementation,
         client_capabilities: ClientCapabilities,
     ) -> Result<InitializeResult> {
-        let params = InitializeParams {
+        let _guard = self.handshake.lock().await;
+        self.establish(InitializeParams {
             protocol_version: MCP_PROTOCOL_VERSION.to_string(),
             capabilities: client_capabilities,
             client_info,
-        };
-        let (result, headers) = self
-            .send_request(
-                "initialize",
-                Some(serde_json::to_value(&params).map_err(Error::SerializationError)?),
-                None,
-            )
-            .await?;
+        })
+        .await
+    }
+
+    /// Called with the handshake lock held. Cancellation leaves the client uninitialized.
+    async fn establish(&self, params: InitializeParams) -> Result<InitializeResult> {
+        *self.session.lock().await = None;
+        let payload = serde_json::to_value(&params)?;
+        let (result, headers) = self.send_request("initialize", Some(payload), None).await?;
 
         let init: InitializeResult =
             serde_json::from_value(result).map_err(Error::SerializationError)?;
@@ -109,21 +139,25 @@ impl MCPClient {
             )));
         }
 
-        let session_id = headers
-            .get("mcp-session-id")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-
-        *self.session.lock().await = Some(Session {
+        let session_id = match headers.get("mcp-session-id") {
+            Some(header) => {
+                let mut id = header.clone();
+                if id.is_empty() || !id.as_bytes().iter().all(u8::is_ascii_graphic) {
+                    return Err(Error::ConfigError("Invalid MCP session header".into()));
+                }
+                id.set_sensitive(true);
+                Some(id)
+            }
+            None => None,
+        };
+        let session = Arc::new(Session {
+            params,
             capabilities: init.capabilities.clone(),
             protocol_version: init.protocol_version.clone(),
             session_id,
         });
-
-        // Required by the spec before any other requests.
-        self.send_notification("notifications/initialized", None)
-            .await?;
-
+        self.send_initialized(&session).await?;
+        *self.session.lock().await = Some(session);
         Ok(init)
     }
 
@@ -179,16 +213,48 @@ impl MCPClient {
 
     /// Send an arbitrary initialized MCP request (e.g. paginated list calls
     /// with a `cursor`). Returns the raw JSON-RPC `result`.
+    /// On session expiry the client reinitializes. Only list requests are replayed once.
+    /// Tool calls and custom requests return the original error to avoid duplicate effects.
+    /// JSON-RPC errors preserve the signed number in `ApiError.metadata["rpc_code"]`.
     pub async fn request(
         &self,
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let session = self.require_session().await?;
-        let (result, _) = self
-            .send_request(method, Some(params), Some(&session))
-            .await?;
-        Ok(result)
+        let mut session = self.require_session().await?;
+        let mut replay = matches!(method, "tools/list" | "resources/list" | "prompts/list")
+            .then(|| params.clone());
+        let mut payload = params;
+        loop {
+            let error = match self
+                .send_request(method, Some(payload), Some(&session))
+                .await
+            {
+                Ok((result, _)) => return Ok(result),
+                Err(
+                    error @ Error::ApiError {
+                        code: 404,
+                        metadata: None,
+                        ..
+                    },
+                ) if session.session_id.is_some() => error,
+                Err(error) => return Err(error),
+            };
+            // A concurrent request may already have replaced this specific session.
+            let _guard = self.handshake.lock().await;
+            let current = self.session.lock().await.clone();
+            if current
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &session))
+            {
+                self.establish(session.params.clone()).await?;
+            }
+            let Some(retry_params) = replay.take() else {
+                return Err(error);
+            };
+            session = self.require_session().await?;
+            payload = retry_params;
+        }
     }
 
     /// Get the server capabilities negotiated during `initialize`.
@@ -197,7 +263,7 @@ impl MCPClient {
             .lock()
             .await
             .as_ref()
-            .map(|s| s.capabilities.clone())
+            .map(|session| session.capabilities.clone())
     }
 
     /// Get the protocol version negotiated during `initialize`.
@@ -206,10 +272,10 @@ impl MCPClient {
             .lock()
             .await
             .as_ref()
-            .map(|s| s.protocol_version.clone())
+            .map(|session| session.protocol_version.clone())
     }
 
-    async fn require_session(&self) -> Result<Session> {
+    async fn require_session(&self) -> Result<Arc<Session>> {
         self.session
             .lock()
             .await
@@ -233,7 +299,7 @@ impl MCPClient {
         params: Option<serde_json::Value>,
         session: Option<&Session>,
     ) -> Result<(serde_json::Value, reqwest::header::HeaderMap)> {
-        let request_id = Self::generate_id();
+        let request_id = uuid::Uuid::new_v4().to_string();
         let request = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
             id: request_id.clone(),
@@ -241,15 +307,20 @@ impl MCPClient {
             params,
         };
 
-        let response = self.post_jsonrpc(&request, session).await?;
+        let body = serde_json::to_string(&request).map_err(Error::SerializationError)?;
+        let _permit = self.acquire_permit().await?;
+        let response = self.post_body(body, session).await?;
         let headers = response.headers().clone();
-        let rpc = self.parse_rpc_body(response, &request_id).await?;
+        let rpc = read_rpc(response, &request_id, self.config.max_response_size).await?;
 
         if let Some(error) = rpc.error {
             return Err(Error::ApiError {
                 code: u16::try_from(error.code).unwrap_or(500),
-                message: error.message,
-                metadata: error.data,
+                message: safe_diagnostic(&error.message, "MCP request failed", session),
+                metadata: Some(serde_json::json!({
+                    "rpc_code": error.code,
+                    "data": error.data.map(|data| redact_metadata(data, session.and_then(Session::id))),
+                })),
             });
         }
 
@@ -259,55 +330,31 @@ impl MCPClient {
         }
     }
 
-    /// Send a JSON-RPC notification (no id, no result expected).
-    async fn send_notification(
-        &self,
-        method: &str,
-        params: Option<serde_json::Value>,
-    ) -> Result<()> {
-        #[derive(serde::Serialize)]
-        struct Notification<'a> {
-            jsonrpc: &'a str,
-            method: &'a str,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            params: Option<serde_json::Value>,
-        }
-        let notification = Notification {
-            jsonrpc: "2.0",
-            method,
-            params,
-        };
-        let body = serde_json::to_string(&notification).map_err(Error::SerializationError)?;
-        let session = self.session.lock().await.clone();
-        let response = self.post_body(&body, session.as_ref()).await?;
-        if !response.status().is_success() {
-            let status_code = response.status().as_u16();
-            let raw_body = self.read_error_body(response).await;
-            return Err(Error::ApiError {
-                code: status_code,
-                message: create_safe_error_message(&raw_body, "MCP server error"),
-                metadata: None,
-            });
+    async fn send_initialized(&self, session: &Session) -> Result<()> {
+        let body = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        let _permit = self.acquire_permit().await?;
+        let response = self.post_body(body.to_owned(), Some(session)).await?;
+        if response.status() != reqwest::StatusCode::ACCEPTED {
+            return Err(Error::ConfigError(
+                "Expected 202 for notifications/initialized".into(),
+            ));
         }
         Ok(())
     }
 
-    async fn post_jsonrpc(
-        &self,
-        request: &JsonRpcRequest,
-        session: Option<&Session>,
-    ) -> Result<reqwest::Response> {
-        let body = serde_json::to_string(request).map_err(Error::SerializationError)?;
-        self.post_body(&body, session).await
+    async fn acquire_permit(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
+        tokio::time::timeout(self.config.request_timeout, self.semaphore.acquire())
+            .await
+            .map_err(|_| Error::TimeoutError("Timed out waiting for an MCP request slot".into()))?
+            .map_err(|_| Error::ResourceExhausted("MCP request queue closed".into()))
     }
 
-    /// POST a JSON-RPC message with size limits, timeouts, and session headers.
-    async fn post_body(&self, body: &str, session: Option<&Session>) -> Result<reqwest::Response> {
-        // Acquire semaphore permit to limit concurrent requests
-        let _permit = self.semaphore.acquire().await.map_err(|_| {
-            Error::ResourceExhausted("Too many concurrent MCP requests".to_string())
-        })?;
-
+    /// The caller keeps the permit until the response has been consumed.
+    async fn post_body(
+        &self,
+        body: String,
+        session: Option<&Session>,
+    ) -> Result<reqwest::Response> {
         if body.len() > self.config.max_request_size {
             return Err(Error::ResourceExhausted(format!(
                 "Request too large: {} bytes (max: {})",
@@ -322,131 +369,36 @@ impl MCPClient {
             .header("Content-Type", "application/json")
             // Streamable HTTP: accept both JSON and SSE responses.
             .header("Accept", "application/json, text/event-stream")
-            .body(body.to_string());
+            .body(body);
 
         if let Some(session) = session {
             if let Some(session_id) = &session.session_id {
-                builder = builder.header("Mcp-Session-Id", session_id);
+                builder = builder.header("Mcp-Session-Id", session_id.clone());
             }
             builder = builder.header("MCP-Protocol-Version", session.protocol_version.as_str());
         }
 
-        let response = tokio::time::timeout(self.config.request_timeout, builder.send())
+        let response = builder
+            .send()
             .await
-            .map_err(|_| {
-                Error::TimeoutError(format!(
-                    "MCP request timeout after {:?}",
-                    self.config.request_timeout
-                ))
-            })?
-            .map_err(Error::HttpError)?;
-
+            .map_err(|error| Error::HttpError(error.without_url()))?;
         if !response.status().is_success() {
-            let status_code = response.status().as_u16();
-            let raw_body = self.read_error_body(response).await;
+            let code = response.status().as_u16();
+            let bytes = read_body_bounded(response, self.config.max_response_size)
+                .await
+                .unwrap_or_default();
             return Err(Error::ApiError {
-                code: status_code,
-                message: create_safe_error_message(&raw_body, "MCP server error"),
+                code,
+                message: safe_diagnostic(
+                    &String::from_utf8_lossy(&bytes),
+                    "MCP server error",
+                    session,
+                ),
                 metadata: None,
             });
         }
 
         Ok(response)
-    }
-
-    /// Best-effort bounded read of an error body (never exceeds max_response_size).
-    async fn read_error_body(&self, response: reqwest::Response) -> String {
-        use futures::StreamExt;
-        let mut stream = response.bytes_stream();
-        let mut body: Vec<u8> = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            let Ok(chunk) = chunk else { break };
-            if body.len() + chunk.len() > self.config.max_response_size {
-                break;
-            }
-            body.extend_from_slice(&chunk);
-        }
-        String::from_utf8_lossy(&body).into_owned()
-    }
-
-    /// Read a bounded response body and parse the JSON-RPC response,
-    /// handling both `application/json` and `text/event-stream` payloads.
-    async fn parse_rpc_body(
-        &self,
-        response: reqwest::Response,
-        expected_id: &str,
-    ) -> Result<JsonRpcResponse> {
-        let is_sse = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|ct| ct.starts_with("text/event-stream"));
-
-        // Check response size limit from Content-Length header
-        if let Some(content_length) = response.content_length() {
-            if content_length > self.config.max_response_size as u64 {
-                return Err(Error::ResourceExhausted(format!(
-                    "Response too large: {} bytes (max: {})",
-                    content_length, self.config.max_response_size
-                )));
-            }
-        }
-
-        // Read body with strict size limit on actual bytes
-        use futures::StreamExt;
-        let mut stream = response.bytes_stream();
-        let mut body_bytes = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(Error::HttpError)?;
-            if body_bytes.len() + chunk.len() > self.config.max_response_size {
-                return Err(Error::ResourceExhausted(format!(
-                    "Response body exceeded maximum size of {} bytes",
-                    self.config.max_response_size
-                )));
-            }
-            body_bytes.extend_from_slice(&chunk);
-        }
-
-        let body = String::from_utf8(body_bytes)
-            .map_err(|e| Error::ConfigError(format!("Invalid UTF-8 in response: {}", e)))?;
-
-        let rpc: JsonRpcResponse = if is_sse {
-            // Scan SSE `data:` payloads for the response matching our id.
-            let mut found = None;
-            for line in body.lines() {
-                let Some(data) = line.strip_prefix("data:") else {
-                    continue;
-                };
-                let data = data.trim();
-                if data.is_empty() {
-                    continue;
-                }
-                if let Ok(candidate) = serde_json::from_str::<JsonRpcResponse>(data) {
-                    if candidate.id.as_ref().and_then(|v| v.as_str()) == Some(expected_id) {
-                        found = Some(candidate);
-                        break;
-                    }
-                }
-            }
-            found.ok_or_else(|| {
-                Error::StreamingError(
-                    "MCP SSE stream ended without a response matching the request id".into(),
-                )
-            })?
-        } else {
-            serde_json::from_str(&body).map_err(Error::SerializationError)?
-        };
-
-        // Validate response ID matches request ID.
-        let got_id = rpc.id.as_ref().and_then(|v| v.as_str());
-        if got_id != Some(expected_id) {
-            return Err(Error::ConfigError(format!(
-                "JSON-RPC response ID mismatch: expected {}, got {:?}",
-                expected_id, rpc.id
-            )));
-        }
-
-        Ok(rpc)
     }
 }
 

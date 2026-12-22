@@ -106,7 +106,7 @@ mod tests {
 
     #[tokio::test]
     async fn handle_response_text_enforces_limit_without_content_length() {
-        use crate::utils::retry::handle_response_text;
+        use crate::utils::retry::handle_response_text_bounded;
 
         let mock = MockServer::start().await;
         let huge = "x".repeat(4096);
@@ -120,7 +120,7 @@ mod tests {
             .await;
 
         let response = reqwest::Client::new().get(mock.uri()).send().await.unwrap();
-        let result = handle_response_text(response, "test", 100).await;
+        let result = handle_response_text_bounded(response, "test", 100).await;
         assert!(
             matches!(result, Err(Error::ResponseTooLarge(_, 100))),
             "Expected ResponseTooLarge, got {result:?}"
@@ -164,7 +164,7 @@ mod tests {
             },
         };
         let payload = RequestBuilder::new("openai/gpt-4o", vec![], json!({}))
-            .with_structured_output(schema, true, false)
+            .with_response_schema(schema)
             .build();
         let value = serde_json::to_value(&payload).unwrap();
         assert!(value.get("response_format").is_some());
@@ -504,6 +504,15 @@ mod tests {
         gap: Duration,
         stall_after: Option<Duration>,
     ) -> String {
+        spawn_stream_server("200 OK", chunks, gap, stall_after).await
+    }
+
+    async fn spawn_stream_server(
+        status: &'static str,
+        chunks: Vec<String>,
+        gap: Duration,
+        stall_after: Option<Duration>,
+    ) -> String {
         use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -511,7 +520,7 @@ mod tests {
             let (mut sock, _) = listener.accept().await.unwrap();
             read_full_request(&mut sock).await;
             sock.write_all(
-                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+                format!("HTTP/1.1 {status}\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n").as_bytes(),
             )
             .await
             .unwrap();
@@ -737,5 +746,277 @@ mod tests {
             "Must wait at least the server-requested 1s, got {:?}",
             start.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn profile_selection_preserves_privacy_in_both_orders() {
+        use crate::types::routing::PredefinedModelCoverageProfile::HighestQuality;
+        let server = mock_chat_server().await;
+        for profile_first in [true, false] {
+            let builder = OpenRouterClient::new()
+                .with_base_url(format!("{}/api/v1/", server.uri()))
+                .unwrap();
+            let builder = if profile_first {
+                builder
+                    .with_model_coverage_profile(HighestQuality)
+                    .with_zdr()
+            } else {
+                builder
+                    .with_zdr()
+                    .with_model_coverage_profile(HighestQuality)
+            };
+            let client = builder.with_api_key(TEST_API_KEY).unwrap();
+            let payload =
+                serde_json::to_value(client.chat_request_builder(vec![]).build()).unwrap();
+            assert_eq!(
+                payload["provider"],
+                json!({"zdr":true,"data_collection":"deny"})
+            );
+            client
+                .chat()
+                .unwrap()
+                .chat_completion(chat_request())
+                .await
+                .unwrap();
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            let body = request.body_json::<Value>().unwrap();
+            assert_eq!(
+                body["provider"],
+                json!({"zdr":true,"data_collection":"deny"})
+            );
+        }
+    }
+
+    #[test]
+    fn saved_provider_preferences_keep_restrictions_under_new_names() {
+        use crate::models::provider_preferences::ProviderPreferences;
+        let prefs: ProviderPreferences = serde_json::from_value(json!({
+            "allow":["openai"], "dataCollection":"deny", "allowFallbacks":false, "requireParameters":true
+        })).unwrap();
+        assert_eq!(
+            serde_json::to_value(prefs).unwrap(),
+            json!({
+                "only":["openai"], "data_collection":"deny", "allow_fallbacks":false, "require_parameters":true
+            })
+        );
+        assert!(serde_json::from_value::<ProviderPreferences>(json!({
+            "allow":["openai"],"only":["other"]
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn null_extras_accept_preferences_and_incompatible_extras_fail_closed() {
+        use crate::{
+            api::request::RequestBuilder, models::provider_preferences::ProviderPreferences,
+        };
+        let prefs = ProviderPreferences::new().with_zdr(true);
+        let payload = RequestBuilder::new("model", vec![], Value::Null)
+            .with_provider_preferences(prefs.clone())
+            .unwrap()
+            .build();
+        assert_eq!(
+            serde_json::to_value(payload).unwrap()["provider"]["zdr"],
+            true
+        );
+        for extras in [json!(1), json!([]), json!("bad"), json!(true)] {
+            let result = RequestBuilder::new("model", vec![], extras)
+                .with_provider_preferences(prefs.clone());
+            assert!(matches!(result, Err(Error::ConfigError(_))));
+        }
+    }
+
+    #[test]
+    fn nested_error_details_hide_credentials_and_keep_provider_diagnostics() {
+        let payload = json!({"error":{"message":format!("invalid {TEST_API_KEY}"),"code":TEST_API_KEY,
+            "metadata":{"details":[{"raw":TEST_API_KEY,"sessionId":"opaque-id","API_KEY":"opaque-key","status":400}]}}});
+        let error = Error::from_response_text(400, &payload.to_string());
+        let debug = format!("{error:?}");
+        for marker in [TEST_API_KEY, "opaque-id", "opaque-key"] {
+            assert!(!debug.contains(marker));
+        }
+        let Error::ApiError {
+            metadata: Some(metadata),
+            ..
+        } = error
+        else {
+            panic!("expected provider error")
+        };
+        assert_eq!(metadata["error_metadata"]["details"][0]["status"], 400);
+    }
+
+    #[tokio::test]
+    async fn configured_transport_headers_reach_streaming_chat() {
+        let server = MockServer::start().await;
+        Mock::given(matchers::method("POST"))
+            .and(matchers::header("x-client-policy", "present"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("data: [DONE]\n\n"))
+            .mount(&server)
+            .await;
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-client-policy", "present".parse().unwrap());
+        let transport = reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .unwrap();
+        let config = crate::client::ClientConfig {
+            base_url: server.uri().parse().unwrap(),
+            ..Default::default()
+        };
+        let api = crate::api::chat::ChatApi::new(transport, &config).unwrap();
+        assert!(api
+            .chat_completion_stream(chat_request())
+            .next()
+            .await
+            .is_none());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn oversized_stream_line_fails_before_parsing() {
+        let body = format!(": {}\n\ndata: [DONE]\n\n", "x".repeat(65536));
+        let items = stream_items(&body).await;
+        assert!(
+            matches!(items.as_slice(), [Err(Error::StreamingError(message))] if message.contains("Failed to read stream line"))
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_rejects_line_10001() {
+        let body = format!("{}data: [DONE]\n\n", ": keepalive\n".repeat(10_000));
+        let items = stream_items(&body).await;
+        assert!(
+            matches!(items.as_slice(), [Err(Error::StreamingError(message))] if message.contains("Too many chunks: 10001"))
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_byte_limit_applies_with_and_without_content_length() {
+        let body = format!("{CHUNK}data: [DONE]\n\n");
+        let server = MockServer::start().await;
+        Mock::given(matchers::method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body.clone()))
+            .mount(&server)
+            .await;
+        let raw = spawn_sse_server(vec![body.clone()], Duration::ZERO, None).await;
+        for url in [server.uri(), raw] {
+            let client = OpenRouterClient::new()
+                .with_base_url(url)
+                .unwrap()
+                .with_max_response_bytes(20)
+                .with_api_key(TEST_API_KEY)
+                .unwrap();
+            let items = client
+                .chat()
+                .unwrap()
+                .chat_completion_stream(chat_request())
+                .collect::<Vec<_>>()
+                .await;
+            assert!(
+                matches!(items.as_slice(), [Err(Error::ResponseTooLarge(size,20))] if *size>20)
+            );
+        }
+        let client = OpenRouterClient::new()
+            .with_base_url(server.uri())
+            .unwrap()
+            .with_max_response_bytes(body.len())
+            .with_api_key(TEST_API_KEY)
+            .unwrap();
+        let items = client
+            .chat()
+            .unwrap()
+            .chat_completion_stream(chat_request())
+            .collect::<Vec<_>>()
+            .await;
+        assert!(matches!(items.as_slice(), [Ok(_)]));
+    }
+
+    #[tokio::test]
+    async fn stalled_error_body_obeys_stream_idle_timeout() {
+        let url = spawn_stream_server(
+            "429 Too Many Requests",
+            vec!["{".into()],
+            Duration::ZERO,
+            Some(Duration::from_secs(5)),
+        )
+        .await;
+        let client = OpenRouterClient::new()
+            .with_base_url(url)
+            .unwrap()
+            .with_timeout(Duration::from_millis(200))
+            .with_api_key(TEST_API_KEY)
+            .unwrap();
+        let api = client.chat().unwrap();
+        let mut stream = api.chat_completion_stream(chat_request());
+        let item = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("read stalled");
+        assert!(
+            matches!(item, Some(Err(Error::TimeoutError(msg))) if msg.contains("response data"))
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_headers_leave_insufficient_retry_budget_and_preserve_body() {
+        let server = MockServer::start().await;
+        Mock::given(matchers::method("GET"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .set_delay(Duration::from_millis(300))
+                    .insert_header("Retry-After", "1")
+                    .set_body_string("retry later"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let config = RetryConfig::default().with_total_timeout(Duration::from_millis(1150));
+        let http = reqwest::Client::new();
+        let response =
+            execute_with_retry_builder(&config, "slow_headers", || http.get(server.uri()))
+                .await
+                .unwrap();
+        assert_eq!(response.status(), 429);
+        assert_eq!(response.text().await.unwrap(), "retry later");
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn original_two_argument_helpers_retain_their_default_limit() {
+        use crate::utils::{handle_response_json, handle_response_text};
+        let server = MockServer::start().await;
+        Mock::given(matchers::method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("42"))
+            .mount(&server)
+            .await;
+        let http = reqwest::Client::new();
+        let response = http.get(server.uri()).send().await.unwrap();
+        assert_eq!(
+            handle_response_json::<u64>(response, "legacy")
+                .await
+                .unwrap(),
+            42
+        );
+        let response = http.get(server.uri()).send().await.unwrap();
+        assert_eq!(
+            handle_response_text(response, "legacy").await.unwrap(),
+            "42"
+        );
+        let oversized = "x".repeat(crate::client::DEFAULT_MAX_RESPONSE_BYTES + 1);
+        Mock::given(matchers::method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(oversized))
+            .mount(&server)
+            .await;
+        for text in [true, false] {
+            let response = http.post(server.uri()).send().await.unwrap();
+            let result = if text {
+                handle_response_text(response, "legacy").await
+            } else {
+                handle_response_json::<String>(response, "legacy").await
+            };
+            assert!(matches!(result,Err(Error::ResponseTooLarge(_,limit)) if limit==10*1024*1024));
+        }
     }
 }

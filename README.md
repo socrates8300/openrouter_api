@@ -75,7 +75,9 @@ cargo add openrouter_api --features tracing
 
 > The shorter aliases `rustls` and `native-tls` are kept for backward compatibility but new code should prefer `tls-rustls` / `tls-native-tls`.
 
-Ensure that you have Rust installed and that you're using Cargo for building and testing. **Minimum Supported Rust Version (MSRV): 1.85**, declared via `rust-version` in `Cargo.toml`. Check it locally with the fallback resolver (the committed lockfile targets stable, so re-resolve first and restore it afterwards): `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +1.85.0 update && CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +1.85.0 check`. The full quality gate is `scripts/pre_quality.sh` (format, clippy, builds, tests on both TLS backends, `cargo audit`, docs).
+The **Minimum Supported Rust Version (MSRV)** is 1.85. Git ignores this library’s local `Cargo.lock`.
+Follow [the compatibility check](CONTRIBUTING.md#prerequisites) to test Rust 1.85 in a temporary directory.
+Run `scripts/pre_quality.sh` for formatting, linting, both transport backends, tests, dependency auditing and documentation.
 
 ### Quick Start Examples
 
@@ -228,6 +230,10 @@ async fn main() -> Result<()> {
 
 #### Provider Preferences Example
 
+Use `with_zdr()` on the client builder to require Zero Data Retention across chat and structured requests.
+Selecting a model profile preserves this setting.
+An explicit request provider replaces the client preferences. Include `.with_zdr(true)` on that provider to keep the restriction.
+
 ```rust,no_run
 use openrouter_api::{OpenRouterClient, utils, Result};
 use openrouter_api::models::provider_preferences::{DataCollection, ProviderPreferences, ProviderSort};
@@ -247,7 +253,8 @@ async fn main() -> Result<()> {
     let preferences = ProviderPreferences::new()
         .with_order(vec!["OpenAI".to_string(), "Anthropic".to_string()])
         .with_allow_fallbacks(true)
-        .with_data_collection(DataCollection::Deny) // Enable Zero Data Retention (ZDR)
+        .with_data_collection(DataCollection::Deny)
+        .with_zdr(true) // Require Zero Data Retention endpoints
         .with_allow(vec!["OpenAI".to_string(), "Anthropic".to_string()]) // Explicit allowlist
         .with_sort(ProviderSort::Throughput);
     
@@ -271,7 +278,7 @@ async fn main() -> Result<()> {
 #### Model Context Protocol (MCP) Client Example
 
 ```rust,no_run
-use openrouter_api::mcp_types::{ClientCapabilities, Implementation, RootsCapability};
+use openrouter_api::mcp_types::{ClientCapabilities, Implementation};
 use openrouter_api::{MCPClient, Result};
 use serde_json::json;
 
@@ -284,11 +291,7 @@ async fn main() -> Result<()> {
     let init = client
         .initialize(
             Implementation::new("my-app", "1.0.0"),
-            ClientCapabilities {
-                roots: Some(RootsCapability { list_changed: Some(false) }),
-                sampling: None,
-                elicitation: None,
-            },
+            ClientCapabilities::default(),
         )
         .await?;
     println!("Connected to {} (protocol {})", init.server_info.name, init.protocol_version);
@@ -430,7 +433,7 @@ async fn main() -> Result<()> {
     let by_date = analytics
         .get_activity(
             ActivityRequest::new()
-                .with_date("2025-08-24")
+                .with_date(chrono::Utc::now().date_naive().pred_opt().unwrap().to_string())
                 .with_group_by_workspace(),
         )
         .await?;
@@ -529,7 +532,12 @@ Key features of the MCP client include:
 - **Spec Method Names:** `initialize`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, `prompts/list`, `prompts/get`
 - **Session Handling:** `Mcp-Session-Id` and `MCP-Protocol-Version` headers after `initialize`
 - **Server Capabilities:** Discover and leverage server capabilities
-- **Transport Security:** HTTPS enforced for remote servers (localhost exempt)
+- **Transport security** requires encrypted connections for remote servers by default. The client rejects redirects.
+
+The client publishes a session only after the server accepts the initialization notification.
+A 404 on a session request starts a fresh handshake. Only list requests are replayed, at most once.
+Tool calls return the failure so callers can decide whether repeating the action is safe.
+Use `error.rpc_code()` to read a signed protocol error code.
 
 ```rust,no_run
 use openrouter_api::mcp_types::{ClientCapabilities, Implementation};
@@ -549,7 +557,7 @@ async fn main() -> Result<()> {
 }
 ```
 
-See the [Model Context Protocol specification](https://modelcontextprotocol.io/specification/2025-06-18) for more details. Server-initiated requests (sampling, elicitation) are not supported; use the official [`rmcp`](https://crates.io/crates/rmcp) SDK if you need them.
+See the [Model Context Protocol specification](https://modelcontextprotocol.io/specification/2025-06-18) for more details. The client does not handle roots, sampling, or elicitation. For those server requests, use the official [`rmcp`](https://crates.io/crates/rmcp) SDK if you need them.
 
 ## Plugins
 

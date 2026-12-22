@@ -44,7 +44,7 @@ pub enum Quantization {
 ///
 /// Field names serialize exactly as the OpenRouter API expects
 /// (`only`, `allow_fallbacks`, `data_collection`, `zdr`, ...).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ProviderPreferences {
     /// Ordered list of provider names to prefer.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -52,16 +52,20 @@ pub struct ProviderPreferences {
     /// Explicit allowlist of providers. When set, only these providers are
     /// considered (intersection with `order` if both are provided).
     /// Serializes as `only` on the wire, per the OpenRouter spec.
-    #[serde(rename = "only", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "only",
+        alias = "allow",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub allow: Option<Vec<String>>,
     /// Whether fallback providers are allowed.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(alias = "allowFallbacks", skip_serializing_if = "Option::is_none")]
     pub allow_fallbacks: Option<bool>,
     /// Whether to require providers to support all parameters.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(alias = "requireParameters", skip_serializing_if = "Option::is_none")]
     pub require_parameters: Option<bool>,
     /// Controls data collection for providers ("allow" or "deny").
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(alias = "dataCollection", skip_serializing_if = "Option::is_none")]
     pub data_collection: Option<DataCollection>,
     /// List of provider names to ignore.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,28 +82,12 @@ pub struct ProviderPreferences {
     pub zdr: Option<bool>,
 }
 
-impl Default for ProviderPreferences {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl ProviderPreferences {
     /// Creates a new empty ProviderPreferences.
     ///
     /// All fields are initialized to None.
     pub fn new() -> Self {
-        Self {
-            order: None,
-            allow: None,
-            allow_fallbacks: None,
-            require_parameters: None,
-            data_collection: None,
-            ignore: None,
-            quantizations: None,
-            sort: None,
-            zdr: None,
-        }
+        Self::default()
     }
 
     /// Validates the provider preferences.

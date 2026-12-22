@@ -68,9 +68,11 @@ pub struct RequestBuilder<T: Serialize> {
     structured_output: Option<ResponseFormatConfig>,
     /// Optional list of tools for tool calling.
     tools: Option<Vec<Tool>>,
-    /// Whether to perform JSON Schema validation on the response.
+    /// Legacy caller preference. The payload builder cannot validate responses.
+    #[deprecated(note = "Use StructuredApi::generate for typed responses")]
     pub validate_structured: bool,
-    /// If true, fallback to an unstructured response on validation failure.
+    /// Legacy caller preference. This builder never sends a fallback request.
+    #[deprecated(note = "Handle schema errors explicitly in the caller")]
     pub fallback_on_failure: bool,
 }
 
@@ -82,6 +84,7 @@ impl<T: Serialize> RequestBuilder<T> {
     /// - `model`: The model ID to be used for the request.
     /// - `messages`: A vector of [Message] objects representing the conversation.
     /// - `extra_params`: Any additional parameters to include in the payload.
+    #[allow(deprecated)]
     pub fn new(model: impl Into<String>, messages: Vec<Message>, extra_params: T) -> Self {
         Self {
             model: model.into(),
@@ -94,13 +97,20 @@ impl<T: Serialize> RequestBuilder<T> {
         }
     }
 
-    /// Enables structured output support.
-    ///
-    /// # Parameters
-    ///
-    /// - `config`: A [JsonSchemaConfig] defining the expected structure of the response.
-    /// - `validate`: Whether to perform JSON Schema validation against the response.
-    /// - `fallback`: Whether to fallback to an unstructured response if validation fails.
+    /// Sets the schema sent to the provider. This builder only constructs payloads.
+    #[must_use]
+    pub fn with_response_schema(mut self, config: JsonSchemaConfig) -> Self {
+        self.structured_output = Some(ResponseFormatConfig {
+            format_type: "json_schema".to_string(),
+            json_schema: config,
+        });
+        self
+    }
+
+    /// Compatibility shim. The two flags are available on the builder only.
+    /// They never trigger response validation or a second, potentially billable request.
+    #[deprecated(note = "Use with_response_schema(config) and handle response errors explicitly")]
+    #[allow(deprecated)]
     #[must_use]
     pub fn with_structured_output(
         mut self,
@@ -108,13 +118,9 @@ impl<T: Serialize> RequestBuilder<T> {
         validate: bool,
         fallback: bool,
     ) -> Self {
-        self.structured_output = Some(ResponseFormatConfig {
-            format_type: "json_schema".to_string(),
-            json_schema: config,
-        });
         self.validate_structured = validate;
         self.fallback_on_failure = fallback;
-        self
+        self.with_response_schema(config)
     }
 
     /// Enables tool calling by providing a list of tools.
@@ -194,10 +200,15 @@ impl RequestBuilder<Value> {
         let provider_value =
             serde_json::to_value(preferences).map_err(crate::error::Error::SerializationError)?;
 
-        // Add to the extra params
-        if let Value::Object(ref mut map) = self.extra_params {
-            map.insert("provider".to_string(), provider_value);
+        if self.extra_params.is_null() {
+            self.extra_params = Value::Object(serde_json::Map::new());
         }
+        let map = self.extra_params.as_object_mut().ok_or_else(|| {
+            crate::error::Error::ConfigError(
+                "Provider preferences require object or null extra parameters".into(),
+            )
+        })?;
+        map.insert("provider".to_string(), provider_value);
 
         Ok(self)
     }

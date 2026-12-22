@@ -5,6 +5,8 @@ use std::time::Duration;
 use url::Url;
 use zeroize::ZeroizeOnDrop;
 
+pub(crate) const DEFAULT_MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
+
 /// Secure wrapper for API keys that automatically zeros memory on drop
 ///
 /// # Security Notes
@@ -97,9 +99,8 @@ pub struct ApiConfig {
     /// Client-level provider preferences (e.g. from `with_zdr()`), applied to
     /// requests that accept a `provider` field when the request sets none.
     pub provider_preferences: Option<crate::models::provider_preferences::ProviderPreferences>,
-    /// HTTP client for streaming requests: no total timeout (it would cut off
-    /// healthy long streams). Idle read timeouts are enforced per read by the
-    /// streaming code instead.
+    /// Streaming transport. The default client uses an idle timeout.
+    /// A caller-supplied transport keeps its own timeout policy as well.
     pub stream_client: reqwest::Client,
 }
 
@@ -154,13 +155,20 @@ impl ClientConfig {
     /// The `retry_config` and `headers` are wrapped in `Arc` to avoid
     /// expensive clones on API request hot paths.
     pub fn to_api_config(&self) -> Result<ApiConfig> {
-        let headers = self.build_headers()?;
         let stream_client = reqwest::Client::builder()
             .tcp_keepalive(Duration::from_secs(60))
             .build()
             .map_err(|e| {
                 Error::ConfigError(format!("Failed to create streaming HTTP client: {e}"))
             })?;
+        self.to_api_config_with_stream_client(stream_client)
+    }
+
+    pub(crate) fn to_api_config_with_stream_client(
+        &self,
+        stream_client: reqwest::Client,
+    ) -> Result<ApiConfig> {
+        let headers = self.build_headers()?;
         Ok(ApiConfig {
             base_url: self.base_url.clone(),
             http_referer: self.http_referer.clone(),
@@ -187,7 +195,7 @@ impl Default for ClientConfig {
             user_id: None,
             timeout: Duration::from_secs(120),
             retry_config: RetryConfig::default(),
-            max_response_bytes: 10 * 1024 * 1024, // 10MB
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         }
     }
 }

@@ -1,10 +1,10 @@
 //! Structured output API module for handling JSON schema-based responses
 
 use crate::error::{Error, Result};
-use crate::models::structured::{JsonSchemaConfig, JsonSchemaDefinition};
+use crate::models::structured::JsonSchemaConfig;
 use crate::types::chat::{ChatCompletionRequest, ChatCompletionResponse, Message, MessageContent};
 use crate::utils::{
-    retry::execute_with_retry_builder, retry::handle_response_json,
+    retry::execute_with_retry_builder, retry::handle_response_json_bounded,
     retry::operations::STRUCTURED_GENERATE,
 };
 use reqwest::Client;
@@ -46,16 +46,7 @@ impl StructuredApi {
             provider: self.config.provider_preferences.clone(),
             response_format: Some(crate::api::request::ResponseFormatConfig {
                 format_type: "json_schema".to_string(),
-                json_schema: JsonSchemaConfig {
-                    name: "structured_output".to_string(),
-                    strict: false,
-                    schema: JsonSchemaDefinition {
-                        schema_type: "object".to_string(),
-                        properties: serde_json::Map::new(),
-                        required: None,
-                        additional_properties: None,
-                    },
-                },
+                json_schema: schema_config.clone(),
             }),
             ..Default::default()
         };
@@ -71,34 +62,24 @@ impl StructuredApi {
                 metadata: None,
             })?;
 
-        // Build the request body with the structured output schema
-        let mut body = serde_json::to_value(&request).map_err(Error::SerializationError)?;
-        body["response_format"] = serde_json::json!({
-            "type": "json_schema",
-            "json_schema": {
-                "schema": schema_config.schema,
-                "name": schema_config.name,
-                "strict": schema_config.strict
-            },
-        });
-
         // Execute request with retry logic
         let response =
             execute_with_retry_builder(&self.config.retry_config, STRUCTURED_GENERATE, || {
                 self.client
                     .post(url.clone())
                     .headers((*self.config.headers).clone())
-                    .json(&body)
+                    .json(&request)
             })
             .await?;
 
         // Handle response with consistent error parsing
-        let chat_response: ChatCompletionResponse = handle_response_json::<ChatCompletionResponse>(
-            response,
-            STRUCTURED_GENERATE,
-            self.config.max_response_bytes,
-        )
-        .await?;
+        let chat_response: ChatCompletionResponse =
+            handle_response_json_bounded::<ChatCompletionResponse>(
+                response,
+                STRUCTURED_GENERATE,
+                self.config.max_response_bytes,
+            )
+            .await?;
 
         // Extract the content from the response
         let choice = chat_response

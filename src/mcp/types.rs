@@ -67,7 +67,11 @@ impl Implementation {
 /// Roots capability (client can expose filesystem roots).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RootsCapability {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "listChanged",
+        alias = "list_changed",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub list_changed: Option<bool>,
 }
 
@@ -146,7 +150,7 @@ pub struct Tool {
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(rename = "inputSchema", default)]
+    #[serde(rename = "inputSchema")]
     pub input_schema: serde_json::Value,
     #[serde(rename = "outputSchema", skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<serde_json::Value>,
@@ -165,7 +169,6 @@ pub struct ListToolsResult {
 /// Result of `tools/call`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallToolResult {
-    #[serde(default)]
     pub content: Vec<Content>,
     #[serde(rename = "structuredContent", skip_serializing_if = "Option::is_none")]
     pub structured_content: Option<serde_json::Value>,
@@ -181,14 +184,13 @@ impl CallToolResult {
 
     /// Concatenates all text content items.
     pub fn text_content(&self) -> String {
-        self.content
-            .iter()
-            .filter_map(|c| match c {
-                Content::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("")
+        let mut output = String::new();
+        for item in &self.content {
+            if let Content::Text { text } = item {
+                output.push_str(text);
+            }
+        }
+        output
     }
 }
 

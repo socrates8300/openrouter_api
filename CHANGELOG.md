@@ -2,13 +2,26 @@
 
 ## [Unreleased]
 
+### Request safety and compatibility
+
+- Model profiles preserve Zero Data Retention settings. Legacy preference names remain readable.
+- Streaming respects the supplied transport and the response byte limit. Stalled error bodies time out.
+- Retries account for header latency and preserve server delays above one hour.
+- Model Context Protocol sessions require a successful handshake. Redirects are disabled.
+- Session expiry renews the handshake and retries only list requests, once. Use `Error::rpc_code()` for signed errors.
+- Multiline events complete without waiting for the connection to close. Concurrency limits cover response bodies.
+- Error diagnostics redact credentials and session information.
+- Existing two-argument response helpers retain a 10 MiB limit. Pass explicit limits to `handle_response_text_bounded` and `handle_response_json_bounded`.
+- Use `RequestBuilder::with_response_schema(config)` to set a provider schema. The old validation and fallback flags are deprecated.
+- Use `StructuredApi::generate` to deserialize typed output. Handle failures explicitly to avoid unexpected repeat charges.
+
 ### 🛡️ Security Fixes
 - **API key no longer leaks through `Debug` output.** The `Authorization` header is marked sensitive (`HeaderValue::set_sensitive`), so `{:?}` on the client, config, or headers redacts it. Regression test formats a full `Ready` client.
 - **`max_response_bytes` is enforced again (regression from 0.7.0, commit `0c4c91a`).** Both shared response handlers read bodies through a bounded reader (Content-Length check plus actual bytes read). `SECURITY_ADVISORY.md` corrected: v0.7.0–v0.7.1 were vulnerable.
 - **Provider preferences now serialize with the spec wire names.** `only` (was `allow`), `allow_fallbacks` (was `allowFallbacks`), `data_collection` (was `dataCollection`); `RequestPayload` sends `response_format` (was `responseFormat`). The data-collection opt-out previously went out under a name OpenRouter ignores.
 - **`with_zdr()` now reaches chat requests.** It sets the spec's `zdr: true` flag in addition to `data_collection: "deny"`, and client-level preferences are applied to `chat_completion`, `chat_completion_stream`, and `StructuredApi::generate` when the request sets no `provider` of its own.
 - **API key memory is zeroed on drop.** Removed `#[zeroize(skip)]` from `SecureApiKey`. Documented caveat: copies inside HTTP headers persist for the client's lifetime.
-- **`serde_json` floor raised to 1.0.157** (RUSTSEC-2026-0649 / -0650 / -0659); lockfile updated.
+- **`serde_json` floor raised to 1.0.157** (RUSTSEC-2026-0649 / -0650 / -0659).
 
 ### 🐛 Bug Fixes
 - **Streaming errors surface instead of vanishing.** Mid-stream `event: error` / `{"error": …}` payloads, unparseable chunks, and a stream ending without `[DONE]` now yield `Error::StreamingError`; a cut-off stream no longer looks complete. HTTP error statuses on the streaming path reuse the shared parser (a 429 becomes `RateLimitExceeded` with the server's message).
@@ -30,7 +43,7 @@
 ### 🔧 Internal Improvements
 - **GitHub Actions removed** (`ci.yml`, `release.yml`): Actions are banned for this project. The local gate `scripts/pre_quality.sh` replaces CI; releases are published manually per `TAGGING.md`. Dependabot keeps cargo updates only.
 - **README examples compile as doctests** (`#[doc = include_str!("../README.md")]` under `cfg(doctest)`); broken analytics/providers/models/MCP examples rewritten against the real API.
-- **MSRV check documented for local use**: re-resolve with `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +1.85.0 update`, then `cargo +1.85.0 check` (verified passing; the committed lockfile targets stable and must be restored afterwards).
+- **MSRV check documented for local use**: re-resolve with `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +1.85.0 update`, then `cargo +1.85.0 check` (verified passing; Git ignores the local lockfile, so use the temporary copy described in CONTRIBUTING.md).
 - Removed four empty unused files in `src/models/`.
 
 ### 🛡️ Security / Dependency Updates

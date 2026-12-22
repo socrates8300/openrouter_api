@@ -2,18 +2,17 @@
 //!
 //! Deleted files and what replaced them:
 //!   tests/integration/retry_retry_after.rs — partial unit tests exist for the
-//!     parse_retry_after_ms() function, but the end-to-end behavior (server returns
+//!     parse_retry_after() function, but the end-to-end behavior (server returns
 //!     Retry-After header → client waits the specified duration) was never tested
 //!     with an actual mock server.  That's done here.
 //!
 //!   tests/integration/streaming_backpressure.rs — the streaming path in chat.rs
-//!     has safety limits (MAX_LINE_LENGTH, MAX_TOTAL_CHUNKS, semaphore backpressure)
-//!     that are completely untested.  Tests here cover those safety guards via a
-//!     mock SSE server.
+//!     has safety limits (MAX_LINE_LENGTH, MAX_TOTAL_CHUNKS)
+//!     covered with response bodies in security_and_spec_tests.
 //!
 //! Additional retry gaps covered:
 //!   - Retry-After header on 429 actually delays next attempt
-//!   - Max 1-hour cap on Retry-After
+//!   - Refuse delays above the configured retry budget
 //!   - Non-retryable 400 passes through without retry
 //!   - Retry budget exhaustion returns final response (not an internal error)
 
@@ -180,7 +179,7 @@ mod tests {
     }
 
     // =========================================================================
-    // Retry-After capped at max_backoff_ms — huge values don't cause long waits
+    // Retry-After above the configured interval returns the original response
     // =========================================================================
 
     #[tokio::test]
@@ -510,35 +509,6 @@ mod tests {
         assert!(
             result.is_err(),
             "Malformed JSON must fail deserialization, not silently succeed"
-        );
-    }
-
-    // =========================================================================
-    // Streaming safety limits — line length and chunk count constants
-    // =========================================================================
-
-    #[test]
-    fn test_max_line_length_constant_value() {
-        // The constant is private, but we verify the reasoning: 64KB is enough
-        // for any reasonable SSE line, and small enough to prevent memory bombs.
-        let max_line = 64 * 1024usize;
-        assert_eq!(max_line, 65536);
-        // A 1MB line should exceed this.
-        assert!(1024 * 1024 > max_line);
-    }
-
-    #[test]
-    fn test_max_total_chunks_constant_value() {
-        // 10,000 chunks at ~10 tokens each = ~100,000 tokens — already beyond
-        // any practical model context window at time of writing.
-        let max_chunks = 10_000usize;
-        assert!(
-            max_chunks > 1000,
-            "Max chunks must be large enough for realistic completions"
-        );
-        assert!(
-            max_chunks < 1_000_000,
-            "Max chunks must be bounded to prevent memory exhaustion"
         );
     }
 

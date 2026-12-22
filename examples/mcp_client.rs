@@ -7,7 +7,7 @@
 //! (`https://mcp-server.example.com/mcp`) is a placeholder.
 //! You will need to replace it with the actual URL of your MCP server.
 
-use openrouter_api::mcp_types::{ClientCapabilities, Implementation, RootsCapability};
+use openrouter_api::mcp_types::{ClientCapabilities, Implementation};
 use openrouter_api::{MCPClient, Result};
 use serde_json::json;
 
@@ -23,13 +23,7 @@ async fn main() -> Result<()> {
     let init = client
         .initialize(
             Implementation::new("openrouter_api-example", env!("CARGO_PKG_VERSION")),
-            ClientCapabilities {
-                roots: Some(RootsCapability {
-                    list_changed: Some(false),
-                }),
-                sampling: None,
-                elicitation: None,
-            },
+            ClientCapabilities::default(),
         )
         .await?;
 
