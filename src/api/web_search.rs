@@ -11,6 +11,10 @@ use crate::{
 use reqwest::Client;
 
 /// API endpoint for web search integration.
+///
+/// **Deprecated:** OpenRouter does not expose a standalone `/web/search`
+/// endpoint. Enable web search with [`crate::types::chat::Plugin::web_search()`]
+/// on a chat completion request instead.
 pub struct WebSearchApi {
     pub(crate) client: Client,
     pub(crate) config: crate::client::ApiConfig,
@@ -27,6 +31,13 @@ impl WebSearchApi {
     }
 
     /// Performs a web search with the given request and returns a structured response.
+    ///
+    /// **Deprecated:** the `/web/search` endpoint does not exist on OpenRouter
+    /// (returns 404). Use `Plugin::web_search()` on a chat request instead.
+    #[deprecated(
+        since = "0.7.2",
+        note = "OpenRouter has no /web/search endpoint. Use Plugin::web_search() on a chat request instead."
+    )]
     pub async fn search(&self, request: WebSearchRequest) -> Result<WebSearchResponse> {
         // Validate the request using the validation module
         validate_web_search_request(&request)?;
@@ -52,8 +63,12 @@ impl WebSearchApi {
         .await?;
 
         // Handle response with consistent error parsing
-        let search_response: WebSearchResponse =
-            handle_response_json::<WebSearchResponse>(response, WEB_SEARCH).await?;
+        let search_response: WebSearchResponse = handle_response_json::<WebSearchResponse>(
+            response,
+            WEB_SEARCH,
+            self.config.max_response_bytes,
+        )
+        .await?;
         Ok(search_response)
     }
 

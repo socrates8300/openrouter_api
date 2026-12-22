@@ -42,6 +42,8 @@ impl StructuredApi {
         let request = ChatCompletionRequest {
             model: model.to_string(),
             messages,
+            // Apply client-level provider preferences (e.g. `with_zdr()`).
+            provider: self.config.provider_preferences.clone(),
             response_format: Some(crate::api::request::ResponseFormatConfig {
                 format_type: "json_schema".to_string(),
                 json_schema: JsonSchemaConfig {
@@ -91,8 +93,12 @@ impl StructuredApi {
             .await?;
 
         // Handle response with consistent error parsing
-        let chat_response: ChatCompletionResponse =
-            handle_response_json::<ChatCompletionResponse>(response, STRUCTURED_GENERATE).await?;
+        let chat_response: ChatCompletionResponse = handle_response_json::<ChatCompletionResponse>(
+            response,
+            STRUCTURED_GENERATE,
+            self.config.max_response_bytes,
+        )
+        .await?;
 
         // Extract the content from the response
         let choice = chat_response

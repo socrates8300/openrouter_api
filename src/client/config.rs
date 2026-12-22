@@ -8,12 +8,13 @@ use zeroize::ZeroizeOnDrop;
 /// Secure wrapper for API keys that automatically zeros memory on drop
 ///
 /// # Security Notes
-/// - This type implements `Drop` to securely zero memory
+/// - This type implements `Drop` to securely zero the key's memory
 /// - Does NOT implement `Clone` to prevent secret duplication
 /// - Use references (`&SecureApiKey`) for passing around keys
+/// - Copies made for HTTP headers (`HeaderValue`) live in the HTTP client
+///   and are NOT zeroed by this type; they persist for the client's lifetime
 #[derive(ZeroizeOnDrop)]
 pub struct SecureApiKey {
-    #[zeroize(skip)]
     inner: String,
 }
 
@@ -93,6 +94,13 @@ pub struct ApiConfig {
     pub retry_config: Arc<RetryConfig>,
     pub max_response_bytes: usize,
     pub headers: Arc<HeaderMap>,
+    /// Client-level provider preferences (e.g. from `with_zdr()`), applied to
+    /// requests that accept a `provider` field when the request sets none.
+    pub provider_preferences: Option<crate::models::provider_preferences::ProviderPreferences>,
+    /// HTTP client for streaming requests: no total timeout (it would cut off
+    /// healthy long streams). Idle read timeouts are enforced per read by the
+    /// streaming code instead.
+    pub stream_client: reqwest::Client,
 }
 
 impl ClientConfig {
@@ -102,16 +110,20 @@ impl ClientConfig {
     pub fn build_headers(&self) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
         if let Some(ref key) = self.api_key {
-            let auth_header = HeaderValue::from_str(&key.to_bearer_header())
+            let mut auth_header = HeaderValue::from_str(&key.to_bearer_header())
                 .map_err(|e| Error::ConfigError(format!("Invalid API key header format: {e}")))?;
+            // Mark sensitive so Debug output (client, config, headers) never
+            // prints the key.
+            auth_header.set_sensitive(true);
             headers.insert(AUTHORIZATION, auth_header);
         }
         // Content-Type header is always valid.
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         if let Some(ref referer) = self.http_referer {
             let ref_value = HeaderValue::from_str(referer)
-                .map_err(|e| Error::ConfigError(format!("Invalid Referer header: {e}")))?;
-            headers.insert("Referer", ref_value);
+                .map_err(|e| Error::ConfigError(format!("Invalid HTTP-Referer header: {e}")))?;
+            // OpenRouter's app-attribution header is `HTTP-Referer`, not `Referer`.
+            headers.insert("HTTP-Referer", ref_value);
         }
         if let Some(ref site_title) = self.site_title {
             let title_value = HeaderValue::from_str(site_title)
@@ -143,6 +155,12 @@ impl ClientConfig {
     /// expensive clones on API request hot paths.
     pub fn to_api_config(&self) -> Result<ApiConfig> {
         let headers = self.build_headers()?;
+        let stream_client = reqwest::Client::builder()
+            .tcp_keepalive(Duration::from_secs(60))
+            .build()
+            .map_err(|e| {
+                Error::ConfigError(format!("Failed to create streaming HTTP client: {e}"))
+            })?;
         Ok(ApiConfig {
             base_url: self.base_url.clone(),
             http_referer: self.http_referer.clone(),
@@ -152,6 +170,8 @@ impl ClientConfig {
             retry_config: Arc::new(self.retry_config.clone()),
             max_response_bytes: self.max_response_bytes,
             headers: Arc::new(headers),
+            provider_preferences: None,
+            stream_client,
         })
     }
 }
@@ -160,7 +180,7 @@ impl Default for ClientConfig {
     fn default() -> Self {
         Self {
             api_key: None,
-            base_url: Url::parse("https://openrouter.ai/api/v1")
+            base_url: Url::parse("https://openrouter.ai/api/v1/")
                 .expect("Default base URL should be valid"),
             http_referer: None,
             site_title: None,
@@ -181,8 +201,15 @@ pub struct RetryConfig {
     pub retry_on_status_codes: Vec<u16>,
     /// Total time cap for all retry attempts combined
     pub total_timeout: Duration,
-    /// Maximum interval between retries (enforces upper bound on backoff)
+    /// Maximum interval between retries (enforces upper bound on backoff).
+    /// A server `Retry-After` longer than this is not retried: the response is
+    /// returned to the caller instead of retrying earlier than the server asked.
     pub max_retry_interval: Duration,
+    /// Whether to retry POST (and other non-idempotent) requests after a
+    /// timeout. Defaults to `false`: a timed-out POST may already have been
+    /// processed and billed by the server, so retrying can double-charge.
+    /// Connection failures are still retried because the request was not sent.
+    pub retry_post_timeouts: bool,
 }
 
 impl Default for RetryConfig {
@@ -194,6 +221,7 @@ impl Default for RetryConfig {
             retry_on_status_codes: vec![429, 500, 502, 503, 504],
             total_timeout: Duration::from_secs(120), // 2 minutes total
             max_retry_interval: Duration::from_secs(30), // 30 seconds max between retries
+            retry_post_timeouts: false,
         }
     }
 }
@@ -208,6 +236,12 @@ impl RetryConfig {
     /// Set maximum retry interval
     pub fn with_max_retry_interval(mut self, interval: Duration) -> Self {
         self.max_retry_interval = interval;
+        self
+    }
+
+    /// Opt in to retrying timed-out POST requests (risk: duplicate billing).
+    pub fn with_retry_post_timeouts(mut self, enabled: bool) -> Self {
+        self.retry_post_timeouts = enabled;
         self
     }
 }

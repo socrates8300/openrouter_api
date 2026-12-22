@@ -25,6 +25,9 @@ pub mod operations {
     pub const GET_EMBEDDINGS: &str = "get_embeddings";
 }
 
+/// Cap for draining retryable error bodies (they are discarded, not parsed).
+const RETRY_BODY_DRAIN_LIMIT: usize = 1024 * 1024;
+
 /// Executes an HTTP request with retry logic using a closure for request building
 ///
 /// This version recreates the request for each retry attempt, avoiding request builder consumption.
@@ -53,14 +56,25 @@ where
             )));
         }
 
-        // Rebuild and send the request, bounded by the remaining overall time.
-        let send_fut = request_builder().send();
+        // Rebuild the request and inspect its method: a timed-out
+        // non-idempotent request (POST) may already have been processed and
+        // billed by the server, so it is not retried by default.
+        let builder = request_builder();
+        let method = builder
+            .try_clone()
+            .and_then(|b| b.build().ok())
+            .map(|r| r.method().clone());
+        let timeout_retryable = match &method {
+            Some(m) => m.is_safe() || config.retry_post_timeouts,
+            // Body could not be cloned for inspection: assume non-idempotent.
+            None => config.retry_post_timeouts,
+        };
 
         // We use the remaining time as the timeout for this attempt
-        match timeout(remaining, send_fut).await {
+        match timeout(remaining, builder.send()).await {
             // Outer timeout (this single attempt took too long relative to global timeout)
             Err(_) => {
-                if retry_count < config.max_retries as usize {
+                if timeout_retryable && retry_count < config.max_retries as usize {
                     retry_count += 1;
 
                     // Wait with jitter, but never sleep past the remaining overall time.
@@ -73,16 +87,25 @@ where
                     continue;
                 } else {
                     return Err(Error::TimeoutError(format!(
-                        "Request timeout for {} after {:?}",
-                        operation_name, config.total_timeout
+                        "Request timeout for {} after {:?}{}",
+                        operation_name,
+                        config.total_timeout,
+                        if timeout_retryable {
+                            ""
+                        } else {
+                            " (not retried: a timed-out non-idempotent request may already have been processed; set RetryConfig::retry_post_timeouts to override)"
+                        }
                     )));
                 }
             }
 
             // The send completed; now check whether it succeeded or failed with a network error.
             Ok(Err(e)) => {
-                // Treat transient network failures as retryable (connect/timeouts).
-                if is_retryable_reqwest_error(&e) && retry_count < config.max_retries as usize {
+                // Connection failures mean the request was never sent, so they
+                // are safe to retry for any method. Timeouts follow the
+                // idempotency policy above.
+                let retryable = e.is_connect() || (e.is_timeout() && timeout_retryable);
+                if retryable && retry_count < config.max_retries as usize {
                     retry_count += 1;
 
                     let sleep_ms =
@@ -105,13 +128,25 @@ where
                 if config.retry_on_status_codes.contains(&status_code)
                     && retry_count < config.max_retries as usize
                 {
-                    retry_count += 1;
-
                     // Parse Retry-After (delta-seconds or HTTP date), capped to 1 hour.
                     let retry_after_ms = parse_retry_after_ms(response.headers());
 
-                    // Consume body to free the connection.
-                    if let Err(e) = response.bytes().await {
+                    // Never retry earlier than the server asked. If Retry-After
+                    // exceeds max_retry_interval or the remaining overall time,
+                    // return the response to the caller instead of sleeping
+                    // less than requested.
+                    if let Some(ra) = retry_after_ms {
+                        let cap_ms = config.max_retry_interval.as_millis() as u64;
+                        let remaining_ms = remaining.as_millis() as u64;
+                        if ra > cap_ms || ra > remaining_ms {
+                            return Ok(response);
+                        }
+                    }
+
+                    retry_count += 1;
+
+                    // Drain the body (bounded) to free the connection for reuse.
+                    if let Err(e) = read_body_bounded(response, RETRY_BODY_DRAIN_LIMIT).await {
                         #[cfg(feature = "tracing")]
                         tracing::warn!(
                             operation = operation_name,
@@ -126,10 +161,17 @@ where
                         // Continue anyway since we're retrying
                     }
 
-                    // Decide sleep time: prefer Retry-After, else exponential.
-                    let base_ms = retry_after_ms.unwrap_or(backoff_ms);
-                    let sleep_ms =
-                        jittered_backoff_ms(base_ms, config.max_backoff_ms, &mut rng, remaining);
+                    // Decide sleep time: honor Retry-After exactly (no
+                    // downward jitter), else exponential backoff with jitter.
+                    let sleep_ms = match retry_after_ms {
+                        Some(ra) => ra,
+                        None => jittered_backoff_ms(
+                            backoff_ms,
+                            config.max_backoff_ms,
+                            &mut rng,
+                            remaining,
+                        ),
+                    };
 
                     sleep(Duration::from_millis(sleep_ms)).await;
 
@@ -173,12 +215,6 @@ fn parse_retry_after_ms(headers: &HeaderMap) -> Option<u64> {
     None
 }
 
-/// Recognize transient reqwest errors worth retrying.
-fn is_retryable_reqwest_error(e: &reqwest::Error) -> bool {
-    e.is_timeout() || e.is_connect()
-    // You could add .is_request() if you want to retry malformed responses, but it's usually not transient.
-}
-
 /// Jittered backoff capped by both config.max_backoff_ms and remaining overall time.
 /// Also safety-caps any single sleep to ≤5 minutes.
 fn jittered_backoff_ms(
@@ -208,11 +244,45 @@ fn next_backoff(current_ms: u64, max_backoff_ms: u64) -> u64 {
     doubled.min(max_backoff_ms).min(300_000) // ≤ 5 minutes
 }
 
-/// Handles HTTP response with consistent error parsing
-pub async fn handle_response_text(response: Response, operation_name: &str) -> Result<String> {
+/// Read a response body with a hard byte limit.
+///
+/// Checks `Content-Length` first, then enforces the limit on the actual bytes
+/// read, so a missing or understated header cannot bypass it.
+pub(crate) async fn read_body_bounded(response: Response, max_bytes: usize) -> Result<Vec<u8>> {
+    if let Some(len) = response.content_length() {
+        if len > max_bytes as u64 {
+            return Err(Error::ResponseTooLarge(len as usize, max_bytes));
+        }
+    }
+
+    use futures::StreamExt;
+    let mut stream = response.bytes_stream();
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if body.len() + chunk.len() > max_bytes {
+            return Err(Error::ResponseTooLarge(body.len() + chunk.len(), max_bytes));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Handles HTTP response with consistent error parsing.
+/// `max_bytes` bounds the response body read (see `ClientConfig::max_response_bytes`).
+pub async fn handle_response_text(
+    response: Response,
+    operation_name: &str,
+    max_bytes: usize,
+) -> Result<String> {
     let status = response.status();
     let status_code = status.as_u16();
-    let body = response.text().await?;
+    let body_bytes = read_body_bounded(response, max_bytes).await?;
+    let body = String::from_utf8(body_bytes).map_err(|e| Error::ApiError {
+        code: status_code,
+        message: format!("Invalid UTF-8 in response body for {operation_name}: {e}"),
+        metadata: None,
+    })?;
 
     if !status.is_success() {
         // Avoid `?` inside `Err(...)` which could bubble an internal parse failure
@@ -232,14 +302,21 @@ pub async fn handle_response_text(response: Response, operation_name: &str) -> R
     Ok(body)
 }
 
-/// Handles HTTP response with JSON deserialization
+/// Handles HTTP response with JSON deserialization.
+/// `max_bytes` bounds the response body read (see `ClientConfig::max_response_bytes`).
 pub async fn handle_response_json<T: serde::de::DeserializeOwned>(
     response: Response,
     operation_name: &str,
+    max_bytes: usize,
 ) -> Result<T> {
     let status = response.status();
     let status_code = status.as_u16();
-    let body = response.text().await?;
+    let body_bytes = read_body_bounded(response, max_bytes).await?;
+    let body = String::from_utf8(body_bytes).map_err(|e| Error::ApiError {
+        code: status_code,
+        message: format!("Invalid UTF-8 in response body for {operation_name}: {e}"),
+        metadata: None,
+    })?;
 
     if !status.is_success() {
         let err = Error::from_response_text(status_code, &body);
@@ -387,6 +464,7 @@ mod tests {
             retry_on_status_codes: vec![429, 500, 502, 503, 504],
             total_timeout: Duration::from_millis(200), // Very short timeout
             max_retry_interval: Duration::from_secs(30),
+            retry_post_timeouts: false,
         };
 
         let client = reqwest::Client::new();
@@ -435,6 +513,7 @@ mod tests {
             retry_on_status_codes: vec![500],
             total_timeout: Duration::from_secs(10), // Generous timeout
             max_retry_interval: Duration::from_secs(30),
+            retry_post_timeouts: false,
         };
 
         let start_time = std::time::Instant::now();
@@ -501,6 +580,7 @@ mod tests {
             retry_on_status_codes: vec![500],
             total_timeout: Duration::from_secs(5),
             max_retry_interval: Duration::from_secs(30),
+            retry_post_timeouts: false,
         };
 
         let config = Arc::new(config);
@@ -595,6 +675,7 @@ mod tests {
             retry_on_status_codes: vec![429],
             total_timeout: Duration::from_secs(5),
             max_retry_interval: Duration::from_secs(30),
+            retry_post_timeouts: false,
         };
 
         let start_time = std::time::Instant::now();

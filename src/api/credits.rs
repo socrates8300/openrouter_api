@@ -81,7 +81,12 @@ impl CreditsApi {
         .await?;
 
         // Handle response with consistent error parsing
-        handle_response_json::<CreditsResponse>(response, GET_BALANCE).await
+        handle_response_json::<CreditsResponse>(
+            response,
+            GET_BALANCE,
+            self.config.max_response_bytes,
+        )
+        .await
     }
 }
 

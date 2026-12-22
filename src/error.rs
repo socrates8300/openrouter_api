@@ -85,33 +85,63 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
     /// Creates an API error from a given HTTP response.
+    ///
+    /// The body read is bounded to 10MB (best-effort: an oversized body is
+    /// treated as empty for parsing purposes).
     pub async fn from_response(response: Response) -> Self {
         let status = response.status().as_u16();
-        let text = response.text().await.unwrap_or_default();
+        let bytes = crate::utils::retry::read_body_bounded(response, 10 * 1024 * 1024)
+            .await
+            .unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
         Self::from_response_text(status, &text)
     }
 
     /// Creates an API error from status code and response text.
+    ///
+    /// OpenRouter returns errors as `{"error": {"message", "code", "metadata"}}`.
+    /// A 429 always becomes [`Error::RateLimitExceeded`] with the server's
+    /// message, whether or not the body parses.
     pub fn from_response_text(status: u16, text: &str) -> Self {
-        // Try to parse structured API error response
-        if let Ok(api_error) = serde_json::from_str::<ApiErrorDetails>(text) {
+        // Parse the documented nested error envelope. `message` is required;
+        // `code` may be a number or a string depending on the endpoint.
+        #[derive(Deserialize)]
+        struct ErrorEnvelope {
+            error: ErrorBody,
+        }
+        #[derive(Deserialize)]
+        struct ErrorBody {
+            message: String,
+            #[serde(default)]
+            code: Option<Value>,
+            #[serde(default)]
+            metadata: Option<Value>,
+        }
+
+        let envelope = serde_json::from_str::<ErrorEnvelope>(text).ok();
+
+        // Handle rate limiting first, so a parseable 429 body still maps to
+        // RateLimitExceeded instead of a generic ApiError.
+        if status == 429 {
+            let message = match &envelope {
+                Some(env) => create_safe_error_message(&env.error.message, "Rate limit exceeded"),
+                None => create_safe_error_message(text, "Rate limit exceeded"),
+            };
+            return Error::RateLimitExceeded(message);
+        }
+
+        // Structured API error with the server's message and metadata.
+        if let Some(env) = envelope {
             return Error::ApiError {
                 code: status,
-                message: create_safe_error_message(text, "API error occurred"),
+                message: create_safe_error_message(&env.error.message, "API error occurred"),
                 metadata: Some(serde_json::json!({
-                    "original_response": api_error,
+                    "error_code": env.error.code,
+                    "error_metadata": env.error.metadata,
                     "response_text_length": text.len(),
                     "timestamp": chrono::Utc::now().to_rfc3339()
                 })),
             };
-        }
-
-        // Handle rate limiting specifically
-        if status == 429 {
-            return Error::RateLimitExceeded(create_safe_error_message(
-                text,
-                "Rate limit exceeded",
-            ));
         }
 
         Error::ApiError {

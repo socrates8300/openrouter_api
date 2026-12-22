@@ -21,7 +21,6 @@ use serde_json::Value;
 
 /// Representation for enabling structured outputs in the request payload.
 #[derive(Debug, Clone, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
 pub struct ResponseFormatConfig {
     /// Fixed string indicating the type of response format.
     #[serde(rename = "type")]
@@ -40,7 +39,6 @@ pub struct ResponseFormatConfig {
 /// - Optionally, tool calling instructions.
 /// - Any extra parameters merged using flattening.
 #[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct RequestPayload<T: Serialize> {
     /// The model ID to use.
     pub model: String,
@@ -177,6 +175,7 @@ impl RequestBuilder<Value> {
     ///     ignore: None,
     ///     quantizations: None,
     ///     sort: Some(ProviderSort::Throughput),
+    ///     zdr: None,
     /// };
     ///
     /// let builder = RequestBuilder::new("openai/gpt-4o", vec![], json!({}))

@@ -104,8 +104,12 @@ impl ProvidersApi {
         .await?;
 
         // Handle response with consistent error parsing
-        let providers_response =
-            handle_response_json::<ProvidersResponse>(response, GET_PROVIDERS).await?;
+        let providers_response = handle_response_json::<ProvidersResponse>(
+            response,
+            GET_PROVIDERS,
+            self.config.max_response_bytes,
+        )
+        .await?;
 
         // Cache the response
         if let Ok(mut cache) = self.cache.lock() {

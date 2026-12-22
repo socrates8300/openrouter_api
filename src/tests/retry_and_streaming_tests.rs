@@ -54,6 +54,7 @@ mod tests {
             retry_on_status_codes: vec![429],
             total_timeout: Duration::from_secs(10),
             max_retry_interval: Duration::from_secs(30),
+            retry_post_timeouts: false,
         };
 
         let client = reqwest::Client::new();
@@ -99,6 +100,7 @@ mod tests {
             retry_on_status_codes: vec![429],
             total_timeout: Duration::from_secs(5),
             max_retry_interval: Duration::from_secs(30),
+            retry_post_timeouts: false,
         };
 
         let client = reqwest::Client::new();
@@ -151,6 +153,7 @@ mod tests {
             retry_on_status_codes: vec![429],
             total_timeout: Duration::from_secs(15),
             max_retry_interval: Duration::from_secs(30),
+            retry_post_timeouts: false,
         };
 
         let client = reqwest::Client::new();
@@ -181,29 +184,23 @@ mod tests {
     // =========================================================================
 
     #[tokio::test]
-    async fn test_retry_after_capped_at_max_backoff() {
+    async fn test_retry_after_beyond_max_retry_interval_returns_response() {
         let mock_server = MockServer::start().await;
 
-        // First request: 429 with absurdly large Retry-After (99999 seconds)
+        // 429 with absurdly large Retry-After (99999 seconds).
         Mock::given(matchers::method("GET"))
             .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "99999"))
-            .up_to_n_times(1)
-            .mount(&mock_server)
-            .await;
-
-        // Second request: 200 OK
-        Mock::given(matchers::method("GET"))
-            .respond_with(ResponseTemplate::new(200))
             .mount(&mock_server)
             .await;
 
         let config = RetryConfig {
             max_retries: 2,
             initial_backoff_ms: 50,
-            max_backoff_ms: 500, // Cap at 500ms
+            max_backoff_ms: 500,
             retry_on_status_codes: vec![429],
             total_timeout: Duration::from_secs(5),
             max_retry_interval: Duration::from_secs(30),
+            retry_post_timeouts: false,
         };
 
         let client = reqwest::Client::new();
@@ -216,13 +213,19 @@ mod tests {
 
         let elapsed = start.elapsed();
 
-        assert!(result.is_ok(), "Should succeed after retry: {:?}", result);
-        // parse_retry_after_ms caps at 1 hour (3600s), but jittered_backoff_ms
-        // further caps at max_backoff_ms (500ms). So total should be well under 2s.
+        // The server asked for longer than max_retry_interval: we must not
+        // retry earlier than asked, so the 429 response is returned as-is.
+        let response = result.expect("Should return the 429 response without retrying");
+        assert_eq!(response.status().as_u16(), 429);
         assert!(
             elapsed < Duration::from_secs(2),
-            "Retry-After 99999 should be capped to max_backoff_ms (500ms), got: {:?}",
+            "Should return promptly instead of sleeping, got: {:?}",
             elapsed
+        );
+        assert_eq!(
+            mock_server.received_requests().await.unwrap().len(),
+            1,
+            "Must not retry earlier than the server asked"
         );
     }
 
@@ -252,6 +255,7 @@ mod tests {
             retry_on_status_codes: vec![429, 500, 502, 503, 504],
             total_timeout: Duration::from_secs(5),
             max_retry_interval: Duration::from_secs(30),
+            retry_post_timeouts: false,
         };
 
         let client = reqwest::Client::new();
@@ -299,6 +303,7 @@ mod tests {
             retry_on_status_codes: vec![429, 500, 502, 503, 504],
             total_timeout: Duration::from_secs(5),
             max_retry_interval: Duration::from_secs(30),
+            retry_post_timeouts: false,
         };
 
         let client = reqwest::Client::new();
@@ -342,6 +347,7 @@ mod tests {
             retry_on_status_codes: vec![503],
             total_timeout: Duration::from_secs(10),
             max_retry_interval: Duration::from_secs(30),
+            retry_post_timeouts: false,
         };
 
         let client = reqwest::Client::new();
@@ -385,6 +391,7 @@ mod tests {
             retry_on_status_codes: vec![500],
             total_timeout: Duration::from_secs(10),
             max_retry_interval: Duration::from_secs(30),
+            retry_post_timeouts: false,
         };
 
         let client = reqwest::Client::new();

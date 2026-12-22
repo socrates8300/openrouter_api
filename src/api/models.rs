@@ -50,6 +50,11 @@ impl ModelsApi {
         .await?;
 
         // Handle response with consistent error parsing
-        handle_response_json::<ModelsResponse>(response, LIST_MODELS).await
+        handle_response_json::<ModelsResponse>(
+            response,
+            LIST_MODELS,
+            self.config.max_response_bytes,
+        )
+        .await
     }
 }

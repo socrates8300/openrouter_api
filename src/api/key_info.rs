@@ -59,7 +59,12 @@ impl KeyInfoApi {
         })
         .await?;
 
-        handle_response_json::<KeyInfoResponse>(response, GET_KEY_INFO).await
+        handle_response_json::<KeyInfoResponse>(
+            response,
+            GET_KEY_INFO,
+            self.config.max_response_bytes,
+        )
+        .await
     }
 }
 

@@ -87,7 +87,12 @@ impl EmbeddingsApi {
             })
             .await?;
 
-        handle_response_json::<EmbeddingResponse>(response, GET_EMBEDDINGS).await
+        handle_response_json::<EmbeddingResponse>(
+            response,
+            GET_EMBEDDINGS,
+            self.config.max_response_bytes,
+        )
+        .await
     }
 
     /// Convenience method to embed a single string.

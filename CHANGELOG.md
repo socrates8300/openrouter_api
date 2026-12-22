@@ -2,6 +2,36 @@
 
 ## [Unreleased]
 
+### 🛡️ Security Fixes
+- **API key no longer leaks through `Debug` output.** The `Authorization` header is marked sensitive (`HeaderValue::set_sensitive`), so `{:?}` on the client, config, or headers redacts it. Regression test formats a full `Ready` client.
+- **`max_response_bytes` is enforced again (regression from 0.7.0, commit `0c4c91a`).** Both shared response handlers read bodies through a bounded reader (Content-Length check plus actual bytes read). `SECURITY_ADVISORY.md` corrected: v0.7.0–v0.7.1 were vulnerable.
+- **Provider preferences now serialize with the spec wire names.** `only` (was `allow`), `allow_fallbacks` (was `allowFallbacks`), `data_collection` (was `dataCollection`); `RequestPayload` sends `response_format` (was `responseFormat`). The data-collection opt-out previously went out under a name OpenRouter ignores.
+- **`with_zdr()` now reaches chat requests.** It sets the spec's `zdr: true` flag in addition to `data_collection: "deny"`, and client-level preferences are applied to `chat_completion`, `chat_completion_stream`, and `StructuredApi::generate` when the request sets no `provider` of its own.
+- **API key memory is zeroed on drop.** Removed `#[zeroize(skip)]` from `SecureApiKey`. Documented caveat: copies inside HTTP headers persist for the client's lifetime.
+- **`serde_json` floor raised to 1.0.157** (RUSTSEC-2026-0649 / -0650 / -0659); lockfile updated.
+
+### 🐛 Bug Fixes
+- **Streaming errors surface instead of vanishing.** Mid-stream `event: error` / `{"error": …}` payloads, unparseable chunks, and a stream ending without `[DONE]` now yield `Error::StreamingError`; a cut-off stream no longer looks complete. HTTP error statuses on the streaming path reuse the shared parser (a 429 becomes `RateLimitExceeded` with the server's message).
+- **JSON 429 replies map to `RateLimitExceeded`.** `Error::from_response_text` checks the status first and parses the documented `{"error": {message, code, metadata}}` envelope; previously any JSON object parsed as "structured" and produced an `ApiError` with null details.
+- **Base URLs without a trailing slash hit the right path.** `with_base_url` normalizes to a trailing slash (`Url::join` replaces the last segment), and `ClientConfig::default()` uses `…/api/v1/`.
+- **Healthy streams are no longer cut off by the total timeout.** Streaming uses a dedicated HTTP client without a total timeout; the configured timeout is now an idle read timeout (per chunk) plus a bound on the connect/headers phase.
+- **`Retry-After` is honored, never shortened.** Waits are capped by `max_retry_interval` (not `max_backoff_ms`); if the server asks for longer than the cap or the remaining budget, the response is returned instead of retrying early. No downward jitter on server-requested waits.
+- **App attribution sends `HTTP-Referer`** (the header OpenRouter documents), not `Referer`.
+- **Analytics rebuilt from the OpenRouter spec.** `GET /activity` filters are `date`, `api_key_hash`, `user_id`, `group_by=workspace`, `workspace_id` (no more double percent-encoding, no invented `start_date`/`end_date`/pagination). Response types match `ActivityItem` (`date`, `model`, `provider_name`, `usage`, token counters, …); aggregations adapted.
+- **Timed-out POST requests are not retried by default** (duplicate-billing risk). Connection failures still retry for any method; GET timeouts still retry. Opt in with `RetryConfig::retry_post_timeouts`.
+
+### ⚠️ SemVer-Relevant API Changes (Pre-1.0)
+- **MCP client rewritten to the actual protocol (Streamable HTTP).** Spec method names (`initialize`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, `prompts/list`, `prompts/get`), `protocolVersion`/`clientInfo`/`serverInfo` shapes, `notifications/initialized`, `Mcp-Session-Id` + `MCP-Protocol-Version` headers, JSON or SSE responses, HTTPS enforced for remote servers. `initialize` now takes `(Implementation, ClientCapabilities)` and returns `InitializeResult`. Server-initiated requests (sampling/elicitation) are not supported; use `rmcp` if you need them.
+- **`web_search()` deprecated.** OpenRouter has no `/web/search` endpoint (404). Use `Plugin::web_search()` on a chat request.
+- **Analytics types replaced** (`ActivityItem`/`ActivityRequest` per spec; `ActivityData`, `SortField`, `SortOrder`, date-range/model/provider convenience methods removed).
+- **`RetryConfig` gains `retry_post_timeouts: bool`** (default `false`); `ApiConfig` gains `provider_preferences` and `stream_client` fields.
+- **`ProviderPreferences` gains `zdr: Option<bool>`**; the Rust field `allow` serializes as `only`.
+
+### 🔧 Internal Improvements
+- **README examples compile as doctests** (`#[doc = include_str!("../README.md")]` under `cfg(doctest)`); broken analytics/providers/models/MCP examples rewritten against the real API.
+- **MSRV check documented for local use**: re-resolve with `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +1.85.0 update`, then `cargo +1.85.0 check` (verified passing; the committed lockfile targets stable and must be restored afterwards).
+- Removed four empty unused files in `src/models/`.
+
 ### 🛡️ Security / Dependency Updates
 - **`reqwest 0.12 → 0.13` (#72).** Feature mapping updated for the renamed TLS features: `rustls-tls` → `rustls`, and the now-opt-in `query` feature is enabled (the client uses `.query()`). Two upstream behavior changes ride along:
   - The rustls crypto provider is now **aws-lc-rs** (was ring). Building with `tls-rustls` now needs a C toolchain and CMake.

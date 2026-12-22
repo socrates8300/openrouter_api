@@ -41,15 +41,18 @@ pub enum Quantization {
 }
 
 /// Strongly‑typed provider preferences.
+///
+/// Field names serialize exactly as the OpenRouter API expects
+/// (`only`, `allow_fallbacks`, `data_collection`, `zdr`, ...).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
 pub struct ProviderPreferences {
     /// Ordered list of provider names to prefer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order: Option<Vec<String>>,
     /// Explicit allowlist of providers. When set, only these providers are
     /// considered (intersection with `order` if both are provided).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Serializes as `only` on the wire, per the OpenRouter spec.
+    #[serde(rename = "only", skip_serializing_if = "Option::is_none")]
     pub allow: Option<Vec<String>>,
     /// Whether fallback providers are allowed.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -69,6 +72,10 @@ pub struct ProviderPreferences {
     /// Sorting strategy to use when no explicit order is provided.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sort: Option<ProviderSort>,
+    /// Whether to restrict routing to Zero Data Retention (ZDR) endpoints.
+    /// When true, only endpoints that do not retain prompts are used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zdr: Option<bool>,
 }
 
 impl Default for ProviderPreferences {
@@ -91,6 +98,7 @@ impl ProviderPreferences {
             ignore: None,
             quantizations: None,
             sort: None,
+            zdr: None,
         }
     }
 
@@ -167,6 +175,12 @@ impl ProviderPreferences {
     /// Sets the sort preference.
     pub fn with_sort(mut self, sort: ProviderSort) -> Self {
         self.sort = Some(sort);
+        self
+    }
+
+    /// Restricts routing to Zero Data Retention (ZDR) endpoints.
+    pub fn with_zdr(mut self, zdr: bool) -> Self {
+        self.zdr = Some(zdr);
         self
     }
 }

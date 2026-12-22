@@ -184,11 +184,19 @@ impl OpenRouterClient<Unconfigured> {
         base_url: impl Into<String>,
     ) -> Result<OpenRouterClient<NoAuth>> {
         let url_str = base_url.into();
-        self.config.base_url = Url::parse(&url_str).map_err(|e| {
+        let mut url = Url::parse(&url_str).map_err(|e| {
             Error::ConfigError(format!(
                 "Invalid base URL '{url_str}': {e}. Expected format: 'https://api.example.com/v1/'"
             ))
         })?;
+        // `Url::join` replaces the last path segment, so a base URL without a
+        // trailing slash would drop the final segment (e.g. `/api/v1` ->
+        // `/api/chat/completions`). Normalize to a trailing slash.
+        if !url.path().ends_with('/') {
+            let path = format!("{}/", url.path());
+            url.set_path(&path);
+        }
+        self.config.base_url = url;
         crate::utils::https::enforce_https(&self.config.base_url)?;
         Ok(self.transition_to_no_auth())
     }
@@ -351,7 +359,11 @@ impl OpenRouterClient<NoAuth> {
         self
     }
 
-    /// Enables Zero Data Retention (ZDR) by setting data collection to "deny".
+    /// Enables Zero Data Retention (ZDR): restricts routing to ZDR endpoints
+    /// (`zdr: true`) and sets data collection to "deny".
+    ///
+    /// The preferences are applied to every chat request (including streaming
+    /// and structured output) that does not set its own `provider` field.
     #[must_use = "returns updated client that should be used for API calls"]
     pub fn with_zdr(mut self) -> Self {
         use crate::models::provider_preferences::{DataCollection, ProviderPreferences};
@@ -364,6 +376,7 @@ impl OpenRouterClient<NoAuth> {
             .provider_preferences
             .get_or_insert(ProviderPreferences::new());
         prefs.data_collection = Some(DataCollection::Deny);
+        prefs.zdr = Some(true);
         self
     }
 
@@ -381,7 +394,13 @@ impl OpenRouterClient<NoAuth> {
             .map_err(|e| Error::ConfigError(format!("Failed to create HTTP client: {e}")))?;
 
         // Cache the ApiConfig so accessor methods don't rebuild it each time
-        let api_config = self.config.to_api_config()?;
+        let mut api_config = self.config.to_api_config()?;
+        // Carry client-level provider preferences (e.g. with_zdr) into every
+        // API instance so they reach requests that accept a `provider` field.
+        api_config.provider_preferences = self
+            .router_config
+            .as_ref()
+            .and_then(|rc| rc.provider_preferences.clone());
 
         Ok(OpenRouterClient {
             config: self.config,
@@ -435,6 +454,15 @@ impl OpenRouterClient<Ready> {
     }
 
     /// Provides access to the web search endpoint.
+    ///
+    /// **Deprecated:** OpenRouter has no standalone `/web/search` endpoint
+    /// (it returns 404). Use the web search plugin instead:
+    /// `ChatCompletionRequest { plugins: Some(vec![Plugin::web_search()]), .. }`
+    /// or the `:online` model routing shortcut.
+    #[deprecated(
+        since = "0.7.2",
+        note = "OpenRouter has no /web/search endpoint. Use Plugin::web_search() on a chat request instead."
+    )]
     pub fn web_search(&self) -> Result<crate::api::web_search::WebSearchApi> {
         let (client, config) = self.get_client_and_config()?;
         Ok(crate::api::web_search::WebSearchApi { client, config })

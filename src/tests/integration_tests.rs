@@ -16,7 +16,7 @@ mod tests {
     use crate::types::chat::{
         ChatCompletionRequest, ChatCompletionResponse, Message, MessageContent,
     };
-    use crate::types::ids::{ActivityId, GenerationId};
+    use crate::types::ids::GenerationId;
     use crate::types::status::{CancellationStatus, StreamingStatus};
     use serde_json::{json, Value};
     use url::Url;
@@ -291,6 +291,7 @@ mod tests {
                 crate::models::provider_preferences::Quantization::Int8,
             ]),
             sort: Some(crate::models::provider_preferences::ProviderSort::Throughput),
+            zdr: None,
         };
 
         // Start with an empty extra parameters object.
@@ -309,8 +310,13 @@ mod tests {
         // Check that the serialized JSON contains the "provider" key with the expected configuration.
         let payload_value: Value = serde_json::from_str(&payload_json)?;
         let provider_config = payload_value.get("provider").expect("provider key missing");
-        assert_eq!(provider_config.get("allowFallbacks").unwrap(), false);
+        // Wire names must match the OpenRouter spec (snake_case, `only`).
+        assert_eq!(provider_config.get("allow_fallbacks").unwrap(), false);
+        assert_eq!(provider_config.get("require_parameters").unwrap(), true);
+        assert_eq!(provider_config.get("data_collection").unwrap(), "deny");
         assert_eq!(provider_config.get("sort").unwrap(), "throughput");
+        assert!(provider_config.get("allowFallbacks").is_none());
+        assert!(provider_config.get("dataCollection").is_none());
 
         Ok(())
     }
@@ -362,6 +368,7 @@ mod tests {
             ignore: Some(vec!["Azure".to_string()]),
             quantizations: None,
             sort: Some(ProviderSort::Throughput),
+            zdr: None,
         };
 
         // Create a chat completion request with provider preferences
@@ -422,11 +429,15 @@ mod tests {
         assert!(order.is_array(), "Order should be an array");
 
         let allow_fallbacks = provider_field
-            .get("allowFallbacks")
-            .expect("allowFallbacks field should exist");
+            .get("allow_fallbacks")
+            .expect("allow_fallbacks field should exist (spec wire name)");
         assert!(
             allow_fallbacks.is_boolean(),
-            "allowFallbacks should be boolean"
+            "allow_fallbacks should be boolean"
+        );
+        assert!(
+            provider_field.get("allowFallbacks").is_none(),
+            "camelCase allowFallbacks must not be sent"
         );
 
         Ok(())
@@ -883,52 +894,33 @@ mod tests {
 
     #[tokio::test]
     async fn test_analytics_serialization_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
-        use crate::types::analytics::{ActivityData, ActivityResponse};
-        use chrono::Utc;
+        use crate::types::analytics::{ActivityItem, ActivityResponse};
 
         let original = ActivityResponse {
-            data: vec![ActivityData {
-                id: ActivityId::new("test-123"),
-                created_at: Utc::now(),
-                model: "test-model".to_string(),
-                total_cost: Some(0.001),
-                tokens_prompt: Some(10),
-                tokens_completion: Some(20),
-                total_tokens: Some(30),
-                provider: Some("test-provider".to_string()),
-                streamed: StreamingStatus::Complete,
-                cancelled: CancellationStatus::NotCancelled,
-                web_search: Some(true),
-                media: Some(false),
-                reasoning: Some(false),
-                finish_reason: Some("stop".to_string()),
-                native_finish_reason: None,
-                origin: None,
-                latency: Some(1000),
-                generation_time: Some(500),
-                moderation_latency: None,
-                cache_discount: None,
-                effective_cost: Some(0.0009),
-                upstream_id: None,
-                user_id: None,
-                http_referer: None,
+            data: vec![ActivityItem {
+                date: "2025-08-24".to_string(),
+                model: "openai/gpt-4.1".to_string(),
+                model_permaslug: Some("openai/gpt-4.1-2025-04-14".to_string()),
+                endpoint_id: Some("550e8400-e29b-41d4-a716-446655440000".to_string()),
+                provider_name: Some("OpenAI".to_string()),
+                usage: Some(0.015),
+                byok_usage_inference: Some(0.012),
+                requests: Some(5),
+                prompt_tokens: Some(50),
+                completion_tokens: Some(125),
+                reasoning_tokens: Some(25),
+                cached_tokens: Some(10),
+                workspace_id: None,
             }],
-            total_count: Some(1),
-            has_more: Some(false),
         };
 
-        // Serialize to JSON
         let json_str = serde_json::to_string(&original)?;
-
-        // Deserialize back
         let deserialized: ActivityResponse = serde_json::from_str(&json_str)?;
 
-        // Verify they're equal
         assert_eq!(original, deserialized);
-        assert_eq!(deserialized.total_cost(), 0.0009);
-        assert_eq!(deserialized.total_tokens(), 30);
-        assert_eq!(deserialized.success_rate(), 100.0);
-        assert_eq!(deserialized.streaming_rate(), 100.0);
+        assert_eq!(deserialized.total_cost(), 0.015);
+        assert_eq!(deserialized.total_tokens(), 175);
+        assert_eq!(deserialized.total_requests(), 5);
 
         Ok(())
     }
@@ -938,137 +930,83 @@ mod tests {
         use crate::types::analytics::ActivityRequest;
 
         // Valid request
-        let request = ActivityRequest::new()
-            .with_start_date("2024-01-01")
-            .with_end_date("2024-01-31")
-            .with_order(crate::types::analytics::SortOrder::Ascending);
+        let request = ActivityRequest::new().with_date("2024-01-01");
         assert!(request.validate().is_ok());
 
         // Invalid date format
-        let request = ActivityRequest::new().with_start_date("2024/01/01");
+        let request = ActivityRequest::new().with_date("2024/01/01");
         assert!(request.validate().is_err());
 
-        // Start date after end date
-        let request = ActivityRequest::new()
-            .with_start_date("2024-02-01")
-            .with_end_date("2024-01-31");
+        // Empty workspace id
+        let request = ActivityRequest::new().with_workspace_id(" ");
         assert!(request.validate().is_err());
 
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_activity_data_convenience_methods() -> Result<(), Box<dyn std::error::Error>> {
-        use crate::types::analytics::ActivityData;
-        use chrono::Utc;
+    async fn test_activity_item_convenience_methods() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::types::analytics::ActivityItem;
 
-        let activity = ActivityData {
-            id: ActivityId::new("test-123"),
-            created_at: Utc::now(),
-            model: "test-model".to_string(),
-            total_cost: Some(0.001),
-            tokens_prompt: Some(10),
-            tokens_completion: Some(20),
-            total_tokens: Some(30),
-            provider: Some("test-provider".to_string()),
-            streamed: StreamingStatus::Complete,
-            cancelled: CancellationStatus::NotCancelled,
-            web_search: Some(true),
-            media: Some(false),
-            reasoning: Some(false),
-            finish_reason: Some("stop".to_string()),
-            native_finish_reason: None,
-            origin: None,
-            latency: Some(1000),
-            generation_time: Some(500),
-            moderation_latency: None,
-            cache_discount: None,
-            effective_cost: Some(0.0009),
-            upstream_id: None,
-            user_id: None,
-            http_referer: None,
+        let item = ActivityItem {
+            date: "2025-08-24".to_string(),
+            model: "openai/gpt-4.1".to_string(),
+            usage: Some(0.001),
+            prompt_tokens: Some(10),
+            completion_tokens: Some(20),
+            ..Default::default()
         };
 
-        // Test that cost calculations return reasonable values
-        assert!(activity.cost_per_token().is_some());
-        assert!(activity.cost_per_million_tokens().is_some());
-        assert!(activity.cost_per_token().unwrap() > 0.0);
-        assert!(activity.cost_per_million_tokens().unwrap() > 0.0);
-        assert_eq!(activity.latency_seconds(), Some(1.0));
-        assert_eq!(activity.generation_time_seconds(), Some(0.5));
-        assert!(activity.is_successful());
-        assert!(activity.was_streamed());
-        assert!(activity.used_web_search());
-        assert!(!activity.included_media());
-        assert!(!activity.used_reasoning());
-        assert_eq!(activity.final_cost(), Some(0.0009));
+        assert_eq!(item.total_tokens(), Some(30));
+        assert!(item.cost_per_token().is_some());
+        assert!(item.cost_per_million_tokens().is_some());
+        assert!(item.cost_per_token().unwrap() > 0.0);
 
         Ok(())
     }
 
     #[tokio::test]
     async fn test_activity_response_aggregations() -> Result<(), Box<dyn std::error::Error>> {
-        use crate::types::analytics::{ActivityData, ActivityResponse};
-        use chrono::Utc;
-
-        let activities = vec![
-            ActivityData {
-                id: ActivityId::new("test-1"),
-                created_at: Utc::now(),
-                model: "model-a".to_string(),
-                total_cost: Some(0.001),
-                total_tokens: Some(100),
-                cancelled: CancellationStatus::NotCancelled,
-                streamed: StreamingStatus::Complete,
-                web_search: Some(true),
-                media: Some(false),
-                reasoning: Some(false),
-                provider: Some("provider-x".to_string()),
-                latency: Some(1000),
-                ..Default::default()
-            },
-            ActivityData {
-                id: ActivityId::new("test-2"),
-                created_at: Utc::now(),
-                model: "model-b".to_string(),
-                total_cost: Some(0.002),
-                total_tokens: Some(200),
-                cancelled: CancellationStatus::Completed,
-                streamed: StreamingStatus::NotStarted,
-                web_search: Some(false),
-                media: Some(true),
-                reasoning: Some(true),
-                provider: Some("provider-y".to_string()),
-                latency: Some(2000),
-                ..Default::default()
-            },
-        ];
+        use crate::types::analytics::{ActivityItem, ActivityResponse};
 
         let response = ActivityResponse {
-            data: activities,
-            total_count: Some(2),
-            has_more: Some(false),
+            data: vec![
+                ActivityItem {
+                    date: "2025-08-24".to_string(),
+                    model: "model-a".to_string(),
+                    provider_name: Some("provider-x".to_string()),
+                    usage: Some(0.001),
+                    requests: Some(1),
+                    prompt_tokens: Some(40),
+                    completion_tokens: Some(60),
+                    ..Default::default()
+                },
+                ActivityItem {
+                    date: "2025-08-24".to_string(),
+                    model: "model-b".to_string(),
+                    provider_name: Some("provider-y".to_string()),
+                    usage: Some(0.002),
+                    requests: Some(1),
+                    prompt_tokens: Some(80),
+                    completion_tokens: Some(120),
+                    ..Default::default()
+                },
+            ],
         };
 
-        assert_eq!(response.total_cost(), 0.003);
+        assert!((response.total_cost() - 0.003).abs() < 1e-12);
         assert_eq!(response.total_tokens(), 300);
+        assert_eq!(response.total_requests(), 2);
         assert_eq!(response.average_cost_per_request(), Some(0.0015));
-        assert_eq!(response.success_rate(), 50.0);
-        assert_eq!(response.streaming_rate(), 50.0);
-        assert_eq!(response.average_latency_seconds(), Some(1.5));
-
-        let feature_usage = response.feature_usage_percentages();
-        assert_eq!(feature_usage.web_search, 50.0);
-        assert_eq!(feature_usage.media, 50.0);
-        assert_eq!(feature_usage.reasoning, 50.0);
-        assert_eq!(feature_usage.streaming, 50.0);
+        assert_eq!(response.group_by_model().len(), 2);
+        assert_eq!(response.group_by_provider().len(), 2);
 
         Ok(())
     }
 
     #[tokio::test]
     async fn test_analytics_convenience_methods() -> Result<(), Box<dyn std::error::Error>> {
-        use crate::types::analytics::ActivityRequest;
+        use crate::types::analytics::{ActivityRequest, GroupBy};
 
         let api_key = "sk-1234567890abcdef1234567890abcdef";
 
@@ -1078,31 +1016,22 @@ mod tests {
 
         let _analytics = client.analytics()?;
 
-        // Test that convenience methods create valid requests
+        // Spec-shaped request: date, api_key_hash, user_id, group_by, workspace_id.
         let request = ActivityRequest::new()
-            .with_start_date("2024-01-01")
-            .with_end_date("2024-01-07")
-            .with_model("test-model")
-            .with_provider("test-provider")
-            .with_sort(crate::types::analytics::SortField::CreatedAt)
-            .with_order(crate::types::analytics::SortOrder::Descending)
-            .with_limit(100)
-            .with_offset(0);
+            .with_date("2025-08-24")
+            .with_api_key_hash("abc123")
+            .with_user_id("user_abc123")
+            .with_group_by_workspace()
+            .with_workspace_id("550e8400-e29b-41d4-a716-446655440000");
 
-        assert_eq!(request.start_date, Some("2024-01-01".to_string()));
-        assert_eq!(request.end_date, Some("2024-01-07".to_string()));
-        assert_eq!(request.model, Some("test-model".to_string()));
-        assert_eq!(request.provider, Some("test-provider".to_string()));
+        assert_eq!(request.date, Some("2025-08-24".to_string()));
+        assert_eq!(request.api_key_hash, Some("abc123".to_string()));
+        assert_eq!(request.user_id, Some("user_abc123".to_string()));
+        assert_eq!(request.group_by, Some(GroupBy::Workspace));
         assert_eq!(
-            request.sort,
-            Some(crate::types::analytics::SortField::CreatedAt)
+            request.workspace_id,
+            Some("550e8400-e29b-41d4-a716-446655440000".to_string())
         );
-        assert_eq!(
-            request.order,
-            Some(crate::types::analytics::SortOrder::Descending)
-        );
-        assert_eq!(request.limit, Some(100));
-        assert_eq!(request.offset, Some(0));
 
         Ok(())
     }

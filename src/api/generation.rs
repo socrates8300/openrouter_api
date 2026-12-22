@@ -117,7 +117,12 @@ impl GenerationApi {
             .await?;
 
         // Handle response with consistent error parsing
-        handle_response_json::<GenerationResponse>(response, GET_GENERATION).await
+        handle_response_json::<GenerationResponse>(
+            response,
+            GET_GENERATION,
+            self.config.max_response_bytes,
+        )
+        .await
     }
 }
 

@@ -1,11 +1,18 @@
-//! Type definitions for the Model Context Protocol.
+//! Type definitions for the Model Context Protocol (MCP).
+//!
+//! Shapes follow the MCP specification (2025-06-18, with 2025-03-26 also
+//! accepted): <https://modelcontextprotocol.io/specification/2025-06-18>
+
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-/// The base protocol version
-pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+/// The protocol version this client requests during `initialize`.
+pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
-/// Base JSON-RPC request structure
+/// Protocol versions this client accepts from a server.
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2025-06-18"];
+
+/// Base JSON-RPC 2.0 request structure.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcRequest {
     pub jsonrpc: String,
@@ -13,177 +20,305 @@ pub struct JsonRpcRequest {
     pub method: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub params: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub protocol_version: Option<String>,
 }
 
-/// Base JSON-RPC response structure
+/// Base JSON-RPC 2.0 response structure.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcResponse {
     pub jsonrpc: String,
-    pub id: String,
+    /// Absent on notifications; echoed from the request otherwise.
+    #[serde(default)]
+    pub id: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<JsonRpcError>,
 }
 
-/// JSON-RPC error object
+/// JSON-RPC error object.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcError {
-    pub code: i32,
+    pub code: i64,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
 }
 
-/// Initialize parameters sent by the client
+/// Name/version identification for a client or server implementation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Implementation {
+    pub name: String,
+    pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+impl Implementation {
+    /// Creates an implementation identifier.
+    pub fn new(name: impl Into<String>, version: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            version: version.into(),
+            title: None,
+        }
+    }
+}
+
+/// Roots capability (client can expose filesystem roots).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RootsCapability {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list_changed: Option<bool>,
+}
+
+/// Capabilities the client declares during `initialize`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClientCapabilities {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roots: Option<RootsCapability>,
+    /// Sampling capability object (empty object when supported).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sampling: Option<serde_json::Value>,
+    /// Elicitation capability object (empty object when supported).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elicitation: Option<serde_json::Value>,
+}
+
+/// Capabilities the server declares in its `initialize` result.
+///
+/// Capability objects are kept as JSON so unknown sub-fields survive.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ServerCapabilities {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resources: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompts: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logging: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completions: Option<serde_json::Value>,
+}
+
+impl ServerCapabilities {
+    /// Whether the server exposes tools.
+    pub fn supports_tools(&self) -> bool {
+        self.tools.is_some()
+    }
+    /// Whether the server exposes resources.
+    pub fn supports_resources(&self) -> bool {
+        self.resources.is_some()
+    }
+    /// Whether the server exposes prompts.
+    pub fn supports_prompts(&self) -> bool {
+        self.prompts.is_some()
+    }
+}
+
+/// Parameters for the `initialize` request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InitializeParams {
-    /// Client capabilities
+    #[serde(rename = "protocolVersion")]
+    pub protocol_version: String,
     pub capabilities: ClientCapabilities,
+    #[serde(rename = "clientInfo")]
+    pub client_info: Implementation,
 }
 
-/// Server capabilities once initialized
+/// Result of the `initialize` request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ServerCapabilities {
-    /// Protocol version supported by the server
+pub struct InitializeResult {
+    #[serde(rename = "protocolVersion")]
     pub protocol_version: String,
-    /// Whether server supports sampling
+    pub capabilities: ServerCapabilities,
+    #[serde(rename = "serverInfo")]
+    pub server_info: Implementation,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub supports_sampling: Option<bool>,
+    pub instructions: Option<String>,
 }
 
-/// Client capabilities
+/// A tool exposed by the server (`tools/list`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ClientCapabilities {
-    /// Protocol version supported by the client
-    pub protocol_version: String,
-    /// Whether client supports sampling
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supports_sampling: Option<bool>,
-}
-
-/// Resource response
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ResourceResponse {
-    /// The resource content
-    pub contents: Vec<ResourceContent>,
-}
-
-/// Resource content
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ResourceContent {
-    /// URI of the resource
-    pub uri: String,
-    /// MIME type of the content
-    pub mime_type: Option<String>,
-    /// Text content
-    pub text: Option<String>,
-    /// Blob content
-    pub blob: Option<ResourceBlob>,
-    /// Optional metadata about the resource
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<serde_json::Value>,
-}
-
-/// Blob content
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ResourceBlob {
-    /// MIME type of the blob
-    pub mime_type: String,
-    /// Base64 encoded data
-    pub data: String,
-}
-
-/// Get resource parameters
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GetResourceParams {
-    /// Resource identifier to fetch
-    pub id: String,
-    /// Optional parameters for the resource request
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parameters: Option<serde_json::Value>,
-}
-
-/// Tool call parameters
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolCallParams {
-    /// Tool identifier to call
-    pub id: String,
-    /// Parameters for the tool call
-    pub parameters: serde_json::Value,
-}
-
-/// Tool call response
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolCallResponse {
-    /// The result of the tool call
-    pub result: serde_json::Value,
-}
-
-/// Prompt execution parameters
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExecutePromptParams {
-    /// Prompt identifier to execute
+pub struct Tool {
     pub name: String,
-    /// Optional arguments for the prompt
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub arguments: Option<serde_json::Value>,
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(rename = "inputSchema", default)]
+    pub input_schema: serde_json::Value,
+    #[serde(rename = "outputSchema", skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<serde_json::Value>,
 }
 
-/// Prompt execution response
+/// Result of `tools/list`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExecutePromptResponse {
-    /// The result of the prompt execution
-    pub result: serde_json::Value,
+pub struct ListToolsResult {
+    pub tools: Vec<Tool>,
+    #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
-/// Sampling request parameters
+/// Result of `tools/call`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SamplingParams {
-    /// Task description for the sampling
-    pub task: String,
-    /// Optional system prompt
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub system_prompt: Option<String>,
-    /// Optional parameters for the sampling
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parameters: Option<serde_json::Value>,
-    /// Include the context in the response?
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub include_context: Option<bool>,
-    /// Maximum number of tokens to sample
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_tokens: Option<u64>,
-    /// Sampling temperature
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f64>,
-    /// Top-p sampling parameter
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub top_p: Option<f64>,
+pub struct CallToolResult {
+    #[serde(default)]
+    pub content: Vec<Content>,
+    #[serde(rename = "structuredContent", skip_serializing_if = "Option::is_none")]
+    pub structured_content: Option<serde_json::Value>,
+    #[serde(rename = "isError", skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
 }
 
-/// Sampling response
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SamplingResponse {
-    /// The result of the sampling
-    pub result: String,
-    /// Stop reason
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stop_reason: Option<String>,
+impl CallToolResult {
+    /// Whether the tool reported an execution error.
+    pub fn is_error(&self) -> bool {
+        self.is_error.unwrap_or(false)
+    }
+
+    /// Concatenates all text content items.
+    pub fn text_content(&self) -> String {
+        self.content
+            .iter()
+            .filter_map(|c| match c {
+                Content::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    }
 }
 
-/// Message object for sampling
+/// Content item in tool results and prompt messages.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SamplingMessage {
-    /// Role of the message author
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum Content {
+    Text {
+        text: String,
+    },
+    Image {
+        /// Base64-encoded image data.
+        data: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
+    Audio {
+        /// Base64-encoded audio data.
+        data: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
+    #[serde(rename = "resource_link")]
+    ResourceLink {
+        uri: String,
+        name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(rename = "mimeType", skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+    },
+    #[serde(rename = "resource")]
+    EmbeddedResource {
+        resource: ResourceContents,
+    },
+}
+
+/// A resource exposed by the server (`resources/list`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Resource {
+    pub uri: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(rename = "mimeType", skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
+/// Result of `resources/list`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListResourcesResult {
+    pub resources: Vec<Resource>,
+    #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Result of `resources/read`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadResourceResult {
+    pub contents: Vec<ResourceContents>,
+}
+
+/// Text or blob contents of a resource.
+///
+/// The spec distinguishes these by the presence of `text` vs `blob`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ResourceContents {
+    Text {
+        uri: String,
+        #[serde(rename = "mimeType", skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+        text: String,
+    },
+    Blob {
+        uri: String,
+        #[serde(rename = "mimeType", skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+        /// Base64-encoded data.
+        blob: String,
+    },
+}
+
+/// A prompt exposed by the server (`prompts/list`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Prompt {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<Vec<PromptArgument>>,
+}
+
+/// An argument accepted by a prompt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptArgument {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required: Option<bool>,
+}
+
+/// Result of `prompts/list`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListPromptsResult {
+    pub prompts: Vec<Prompt>,
+    #[serde(rename = "nextCursor", skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Result of `prompts/get`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GetPromptResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub messages: Vec<PromptMessage>,
+}
+
+/// A message in a prompt result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptMessage {
     pub role: String,
-    /// Content of the message
-    pub content: String,
-    /// Name of the message author
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    pub content: Content,
 }
 
 /// Configuration for MCP client security and performance limits

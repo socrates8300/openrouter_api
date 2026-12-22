@@ -55,12 +55,19 @@ fn test_policy_controls() {
     let prefs = ProviderPreferences {
         allow: Some(vec!["OpenAI".to_string(), "Anthropic".to_string()]),
         data_collection: Some(DataCollection::Deny), // ZDR
+        allow_fallbacks: Some(false),
         ..ProviderPreferences::default()
     };
 
     let json_prefs = serde_json::to_value(&prefs).unwrap();
-    assert_eq!(json_prefs["allow"][0], "OpenAI");
-    assert_eq!(json_prefs["dataCollection"], "deny");
+    // Wire names must match the OpenRouter spec: `only`, `data_collection`,
+    // `allow_fallbacks` — not camelCase, not `allow`.
+    assert_eq!(json_prefs["only"][0], "OpenAI");
+    assert_eq!(json_prefs["data_collection"], "deny");
+    assert_eq!(json_prefs["allow_fallbacks"], false);
+    assert!(json_prefs.get("allow").is_none());
+    assert!(json_prefs.get("dataCollection").is_none());
+    assert!(json_prefs.get("allowFallbacks").is_none());
 }
 
 #[test]
@@ -78,11 +85,16 @@ fn test_web_search_plugin() {
 
 #[test]
 fn test_zdr_helper() {
-    let _client = OpenRouterClient::<Unconfigured>::new()
+    let client = OpenRouterClient::<Unconfigured>::new()
         .skip_url_configuration()
-        .with_zdr();
+        .with_zdr()
+        .with_api_key("sk-test123456789012345678901234567890")
+        .expect("valid test key");
 
-    // We can't easily inspect the private router_config, but we can verify it compiles and runs.
-    // In a real scenario we might want to expose a way to inspect config or use a mock.
-    // For now, this ensures the method exists and doesn't panic.
+    // ZDR must reach the request payload: both the `zdr` flag and the
+    // data-collection opt-out, under the spec field names.
+    let payload = client.chat_request_builder(vec![]).build();
+    let provider = &payload.extra_params["provider"];
+    assert_eq!(provider["zdr"], true);
+    assert_eq!(provider["data_collection"], "deny");
 }

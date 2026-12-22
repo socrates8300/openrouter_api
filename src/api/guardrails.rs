@@ -257,7 +257,7 @@ impl GuardrailsApi {
         })
         .await?;
 
-        handle_response_json::<T>(response, operation).await
+        handle_response_json::<T>(response, operation, self.config.max_response_bytes).await
     }
 
     async fn get_paginated<T>(
@@ -285,7 +285,7 @@ impl GuardrailsApi {
         })
         .await?;
 
-        handle_response_json::<T>(response, operation).await
+        handle_response_json::<T>(response, operation, self.config.max_response_bytes).await
     }
 
     async fn post_json<B, T>(&self, path: &str, operation: &str, body: &B) -> Result<T>
@@ -302,7 +302,7 @@ impl GuardrailsApi {
         })
         .await?;
 
-        handle_response_json::<T>(response, operation).await
+        handle_response_json::<T>(response, operation, self.config.max_response_bytes).await
     }
 
     async fn patch_json<B, T>(&self, path: &str, operation: &str, body: &B) -> Result<T>
@@ -319,7 +319,7 @@ impl GuardrailsApi {
         })
         .await?;
 
-        handle_response_json::<T>(response, operation).await
+        handle_response_json::<T>(response, operation, self.config.max_response_bytes).await
     }
 
     async fn delete_json<T>(&self, path: &str, operation: &str) -> Result<T>
@@ -334,7 +334,7 @@ impl GuardrailsApi {
         })
         .await?;
 
-        handle_response_json::<T>(response, operation).await
+        handle_response_json::<T>(response, operation, self.config.max_response_bytes).await
     }
 
     fn endpoint(&self, path: &str) -> Result<Url> {

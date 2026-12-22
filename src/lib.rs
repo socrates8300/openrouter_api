@@ -24,3 +24,8 @@ pub use mcp::types as mcp_types; // Re-export MCP types
 compile_error!(
     "TLS features tls-rustls and tls-native-tls are mutually exclusive. Please choose only one."
 );
+
+/// Compile the README examples as doctests so they cannot drift from the API.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;

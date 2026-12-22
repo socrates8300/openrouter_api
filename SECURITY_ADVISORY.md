@@ -4,7 +4,7 @@
 **Release Date**: November 30, 2025
 **Version**: 0.4.2
 **Severity**: High
-**Status**: Resolved
+**Status**: Resolved in 0.4.2; regressed in 0.7.0–0.7.1; re-fixed for the next release
 
 ## Summary
 
@@ -22,16 +22,25 @@ A malicious server could exploit this by sending a massive body, causing the cli
 
 **Resolution**: The client now implements a `max_response_bytes` configuration (default 10MB). It checks the `Content-Length` header and enforces the limit on the actual bytes read using a bounded reader.
 
+### Regression (0.7.0–0.7.1)
+
+Commit `0c4c91a` ("feat: API gap phase 1", shipped in v0.7.0) removed the
+bounded read from the shared response handlers, so `max_response_bytes` had
+no effect in v0.7.0 and v0.7.1: response bodies were read without a limit.
+The bounded read is restored in the release following v0.7.1, with
+regression tests proving the limit is enforced with and without a
+`Content-Length` header.
+
 ## Affected Versions
 
-- **Vulnerable**: v0.4.1 and earlier
-- **Patched**: v0.4.2+
-- **Safe**: v0.4.2 (this release and later)
+- **Vulnerable**: v0.4.1 and earlier, and v0.7.0–v0.7.1 (regression)
+- **Patched**: v0.4.2 through v0.6.x, and the release following v0.7.1
+- **Safe**: v0.4.2–v0.6.x; upgrade past v0.7.1 once the fix release is out
 
 ## Recommendations
 
 ### Immediate Actions
-1. **Update Dependencies**: Upgrade to v0.4.2 or later immediately.
+1. **Update Dependencies**: If you are on v0.7.0 or v0.7.1, upgrade to the fix release (after v0.7.1) as soon as it is available; the size limit does nothing on those versions. Otherwise upgrade to v0.4.2 or later.
 2. **Review Configuration**: Ensure `max_response_bytes` in `ClientConfig` is set to an appropriate limit for your environment (default is 10MB).
 
 ---

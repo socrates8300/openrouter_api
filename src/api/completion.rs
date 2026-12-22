@@ -52,7 +52,12 @@ impl CompletionApi {
             .await?;
 
         // Handle response with consistent error parsing
-        handle_response_json::<CompletionResponse>(response, TEXT_COMPLETION).await
+        handle_response_json::<CompletionResponse>(
+            response,
+            TEXT_COMPLETION,
+            self.config.max_response_bytes,
+        )
+        .await
     }
 }
 

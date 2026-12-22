@@ -6,7 +6,7 @@ A production-ready Rust client for the OpenRouter API with comprehensive securit
 
 ### 🏗️ **Architecture & Safety**
 - **Type‑State Builder Pattern:** Compile-time configuration validation ensures all required settings are provided before making requests
-- **Secure Memory Management:** API keys are automatically zeroed on drop using the `zeroize` crate for enhanced security
+- **Secure Memory Management:** API keys are zeroed on drop using the `zeroize` crate (copies inside HTTP headers persist for the client's lifetime)
 - **Comprehensive Error Handling:** Centralized error management with safe error message redaction to prevent sensitive data leakage
 - **Modular Organization:** Clean separation of concerns across modules for models, API endpoints, types, and utilities
 
@@ -30,9 +30,9 @@ A production-ready Rust client for the OpenRouter API with comprehensive securit
 - **Text Completions:** Traditional text completion endpoint with customizable parameters
 - **Tool Calling:** Define and invoke function tools with proper validation
 - **Structured Outputs:** JSON Schema validation for structured response formats
-- **Web Search:** Type-safe web search API integration
+- **Web Search:** Via the `web` plugin on chat requests (the standalone endpoint is deprecated)
 - **Provider Preferences:** Configure model routing, fallbacks, and provider selection
-- **Analytics API:** Comprehensive activity data retrieval with filtering and pagination
+- **Analytics API:** Activity grouped by endpoint for the last 30 UTC days, with date/key/workspace filters
 - **Guardrails Management API:** CRUD plus key/member assignment workflows for management API keys
 - **Providers API:** Provider information management with search and filtering
 - **Enhanced Models API:** Advanced model discovery with filtering, sorting, and search
@@ -42,10 +42,10 @@ A production-ready Rust client for the OpenRouter API with comprehensive securit
 - **Reasoning Config:** Control extended thinking effort, summaries, and token budget for reasoning-capable models
 
 ### 📡 **Model Context Protocol (MCP)**
-- **MCP Client:** Full JSON-RPC client implementation for the [Model Context Protocol](https://modelcontextprotocol.io/)
-- **Resource Access:** Retrieve resources from MCP servers
-- **Tool Invocation:** Execute tools provided by MCP servers
-- **Context Integration:** Seamless context sharing between applications and LLMs
+- **MCP Client:** [Model Context Protocol](https://modelcontextprotocol.io/) client over Streamable HTTP (`initialize`, tools, resources, prompts)
+- **Resource Access:** List and read resources from MCP servers (`resources/list`, `resources/read`)
+- **Tool Invocation:** List and call tools provided by MCP servers (`tools/list`, `tools/call`)
+- **Prompt Access:** List and fetch prompts (`prompts/list`, `prompts/get`)
 - **Concurrency Control:** Semaphore-based limiting for concurrent requests
 - **Secure ID Generation:** UUID v4 usage for request tracking
 
@@ -75,13 +75,13 @@ cargo add openrouter_api --features tracing
 
 > The shorter aliases `rustls` and `native-tls` are kept for backward compatibility but new code should prefer `tls-rustls` / `tls-native-tls`.
 
-Ensure that you have Rust installed and that you're using Cargo for building and testing. **Minimum Supported Rust Version (MSRV): 1.85**, declared via `rust-version` in `Cargo.toml` and checked by the `msrv` job in `.github/workflows/ci.yml`. The CI matrix also runs the test suite on stable and beta toolchains.
+Ensure that you have Rust installed and that you're using Cargo for building and testing. **Minimum Supported Rust Version (MSRV): 1.85**, declared via `rust-version` in `Cargo.toml`. Check it locally with the fallback resolver (the committed lockfile targets stable, so re-resolve first and restore it afterwards): `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +1.85.0 update && CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +1.85.0 check`. The full quality gate is `scripts/pre_quality.sh` (format, clippy, builds, tests on both TLS backends, `cargo audit`, docs).
 
 ### Quick Start Examples
 
 #### Simple Chat Completion
 
-```rust
+```rust,no_run
 use openrouter_api::{OpenRouterClient, Result};
 use openrouter_api::types::chat::{ChatCompletionRequest, ChatRole, Message};
 
@@ -110,7 +110,7 @@ async fn main() -> Result<()> {
 
 #### Multimodal Chat (Audio & PDF)
 
-```rust
+```rust,no_run
 use openrouter_api::{OpenRouterClient, Result};
 use openrouter_api::types::chat::{
     ChatCompletionRequest, ChatRole, Message, MessageContent, ContentPart,
@@ -127,6 +127,7 @@ async fn main() -> Result<()> {
             role: ChatRole::User,
             content: MessageContent::Parts(vec![
                 ContentPart::Text(TextContent {
+                    content_type: ContentType::Text,
                     text: "Analyze this audio and document".to_string(),
                 }),
                 ContentPart::Audio(AudioContent {
@@ -154,9 +155,9 @@ async fn main() -> Result<()> {
 
 #### Routing Shortcuts & Web Search
 
-```rust
-use openrouter_api::{OpenRouterClient, Result, client::{ROUTING_NITRO, ROUTING_ONLINE}};
-use openrouter_api::types::chat::{ChatCompletionRequest, ChatRole, Message};
+```rust,no_run
+use openrouter_api::{OpenRouterClient, Result, client::ROUTING_NITRO};
+use openrouter_api::types::chat::{ChatCompletionRequest, ChatRole, Message, Plugin};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -169,7 +170,7 @@ async fn main() -> Result<()> {
         model,
         messages: vec![Message::text(ChatRole::User, "Search for latest Rust news")],
         // Enable web search plugin
-        plugins: Some(vec!["web".to_string()]),
+        plugins: Some(vec![Plugin::web_search()]),
         ..Default::default()
     };
 
@@ -180,7 +181,7 @@ async fn main() -> Result<()> {
 
 #### Production Configuration
 
-```rust
+```rust,no_run
 use openrouter_api::{OpenRouterClient, Result};
 
 #[tokio::main]
@@ -204,7 +205,7 @@ async fn main() -> Result<()> {
 
 #### Custom Configuration
 
-```rust
+```rust,no_run
 use openrouter_api::{OpenRouterClient, Result};
 use std::time::Duration;
 
@@ -227,11 +228,10 @@ async fn main() -> Result<()> {
 
 #### Provider Preferences Example
 
-```rust
+```rust,no_run
 use openrouter_api::{OpenRouterClient, utils, Result};
 use openrouter_api::models::provider_preferences::{DataCollection, ProviderPreferences, ProviderSort};
 use openrouter_api::types::chat::{ChatCompletionRequest, ChatRole, Message};
-use serde_json::json;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -246,7 +246,6 @@ async fn main() -> Result<()> {
     // Create provider preferences
     let preferences = ProviderPreferences::new()
         .with_order(vec!["OpenAI".to_string(), "Anthropic".to_string()])
-        .with_allow_fallbacks(true)
         .with_allow_fallbacks(true)
         .with_data_collection(DataCollection::Deny) // Enable Zero Data Retention (ZDR)
         .with_allow(vec!["OpenAI".to_string(), "Anthropic".to_string()]) // Explicit allowlist
@@ -271,51 +270,50 @@ async fn main() -> Result<()> {
 
 #### Model Context Protocol (MCP) Client Example
 
-```rust
+```rust,no_run
+use openrouter_api::mcp_types::{ClientCapabilities, Implementation, RootsCapability};
 use openrouter_api::{MCPClient, Result};
-use openrouter_api::mcp_types::{
-    ClientCapabilities, GetResourceParams, ToolCallParams,
-    MCP_PROTOCOL_VERSION
-};
+use serde_json::json;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Create a new MCP client
+    // Create a new MCP client (HTTPS required for remote servers).
     let client = MCPClient::new("https://mcp-server.example.com/mcp")?;
-    
-    // Initialize the client with client capabilities
-    let server_capabilities = client.initialize(ClientCapabilities {
-        protocolVersion: MCP_PROTOCOL_VERSION.to_string(),
-        supportsSampling: Some(true),
-    }).await?;
-    
-    println!("Connected to MCP server with capabilities: {:?}", server_capabilities);
-    
-    // Get a resource from the MCP server
-    let resource = client.get_resource(GetResourceParams {
-        id: "document-123".to_string(),
-        parameters: None,
-    }).await?;
-    
-    println!("Retrieved resource: {}", resource.content);
-    
-    // Call a tool on the MCP server
-    let result = client.tool_call(ToolCallParams {
-        id: "search-tool".to_string(),
-        parameters: serde_json::json!({
-            "query": "Rust programming"
-        }),
-    }).await?;
-    
-    println!("Tool call result: {:?}", result.result);
-    
+
+    // Initialize: sends `initialize`, then `notifications/initialized`.
+    let init = client
+        .initialize(
+            Implementation::new("my-app", "1.0.0"),
+            ClientCapabilities {
+                roots: Some(RootsCapability { list_changed: Some(false) }),
+                sampling: None,
+                elicitation: None,
+            },
+        )
+        .await?;
+    println!("Connected to {} (protocol {})", init.server_info.name, init.protocol_version);
+
+    // Discover and call a tool (`tools/list`, `tools/call`).
+    let tools = client.list_tools().await?;
+    for tool in &tools.tools {
+        println!("Tool: {}", tool.name);
+    }
+    let result = client
+        .call_tool("search", Some(json!({ "query": "Rust programming" })))
+        .await?;
+    println!("Tool result: {}", result.text_content());
+
+    // Read a resource (`resources/read`).
+    let read = client.read_resource("file:///document-123").await?;
+    println!("Read {} content item(s)", read.contents.len());
+
     Ok(())
 }
 ```
 
 #### Text Completion Example
 
-```rust
+```rust,no_run
 use openrouter_api::{OpenRouterClient, utils, Result};
 use openrouter_api::types::completion::CompletionRequest;
 use serde_json::json;
@@ -355,9 +353,9 @@ async fn main() -> Result<()> {
 
 #### Streaming Chat Example
 
-```rust
+```rust,no_run
 use openrouter_api::{OpenRouterClient, utils, Result};
-use openrouter_api::types::chat::{ChatCompletionRequest, ChatRole, Message};
+use openrouter_api::types::chat::{ChatCompletionRequest, ChatRole, Message, MessageContent};
 use futures::StreamExt;
 use std::io::Write;
 
@@ -389,7 +387,7 @@ async fn main() -> Result<()> {
         match chunk {
             Ok(c) => {
                 if let Some(choice) = c.choices.first() {
-                    if let Some(content) = &choice.delta.content {
+                    if let Some(MessageContent::Text(content)) = &choice.delta.content {
                         print!("{}", content);
                         total_content.push_str(content);
                         std::io::stdout().flush().unwrap();
@@ -412,71 +410,40 @@ async fn main() -> Result<()> {
 
 #### Analytics API Example
 
-```rust
-use openrouter_api::{OpenRouterClient, utils, Result};
-use openrouter_api::types::analytics::{AnalyticsQuery, ActivityType, DateRange};
+```rust,no_run
+use openrouter_api::{OpenRouterClient, Result};
+use openrouter_api::types::analytics::ActivityRequest;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Load API key from environment
-    let api_key = utils::load_api_key_from_env()?;
-    
-    // Build the client
-    let client = OpenRouterClient::new()
-        .with_base_url("https://openrouter.ai/api/v1/")?
-        .with_api_key(api_key)?;
+    let client = OpenRouterClient::from_env()?;
+    let analytics = client.analytics()?;
 
-    // Get the analytics API
-    let analytics_api = client.analytics()?;
+    // Recent activity: last 30 completed UTC days (management key required).
+    let recent = analytics.get_recent_activity().await?;
+    println!("Rows: {}", recent.data.len());
+    println!("Total requests: {}", recent.total_requests());
+    println!("Total cost: ${:.6}", recent.total_cost());
+    println!("Total tokens: {}", recent.total_tokens());
 
-    // Example 1: Get all activity data with pagination
-    let mut all_activities = Vec::new();
-    let mut page = 1;
-    
-    loop {
-        let query = AnalyticsQuery::new()
-            .with_page(page)
-            .with_per_page(100);
-            
-        let response = analytics_api.query(query).await?;
-        all_activities.extend(response.data);
-        
-        if response.data.len() < 100 {
-            break; // Last page
-        }
-        page += 1;
+    // A single UTC date, split per workspace.
+    let by_date = analytics
+        .get_activity(
+            ActivityRequest::new()
+                .with_date("2025-08-24")
+                .with_group_by_workspace(),
+        )
+        .await?;
+    for item in &by_date.data {
+        println!("{} {} {:?}: {} requests",
+            item.date, item.model, item.workspace_id, item.requests.unwrap_or(0));
     }
-    
-    println!("Retrieved {} total activities", all_activities.len());
 
-    // Example 2: Filter by specific activity types
-    let chat_query = AnalyticsQuery::new()
-        .with_activity_type(vec![ActivityType::ChatCompletion])
-        .with_per_page(50);
-        
-    let chat_response = analytics_api.query(chat_query).await?;
-    println!("Found {} chat completion activities", chat_response.data.len());
-
-    // Example 3: Get activity within a date range
-    let date_range_query = AnalyticsQuery::new()
-        .with_date_range(DateRange::Custom {
-            start: "2024-01-01".to_string(),
-            end: "2024-01-31".to_string(),
-        });
-        
-    let january_response = analytics_api.query(date_range_query).await?;
-    println!("January activities: {}", january_response.data.len());
-
-    // Example 4: Get usage statistics
-    let usage_stats = analytics_api.usage().await?;
-    println!("Total requests: {}", usage_stats.total_requests);
-    println!("Total tokens: {}", usage_stats.total_tokens);
-
-    // Example 5: Get daily activity for the last 7 days
-    let daily_activity = analytics_api.daily_activity().await?;
-    for day in daily_activity {
-        println!("{}: {} requests, {} tokens", 
-            day.date, day.request_count, day.token_count);
+    // Per-model statistics.
+    for (model, rows) in recent.group_by_model() {
+        let stats = recent.model_stats(&model);
+        println!("Model {}: {} requests, ${:.6} ({} rows)",
+            model, stats.request_count, stats.total_cost, rows.len());
     }
 
     Ok(())
@@ -485,59 +452,31 @@ async fn main() -> Result<()> {
 
 #### Providers API Example
 
-```rust
-use openrouter_api::{OpenRouterClient, utils, Result};
-use openrouter_api::types::providers::{ProvidersQuery, ProviderSort};
+```rust,no_run
+use openrouter_api::{OpenRouterClient, Result};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Load API key from environment
-    let api_key = utils::load_api_key_from_env()?;
-    
-    // Build the client
-    let client = OpenRouterClient::new()
-        .with_base_url("https://openrouter.ai/api/v1/")?
-        .with_api_key(api_key)?;
+    let client = OpenRouterClient::from_env()?;
+    let providers = client.providers()?;
 
-    // Get the providers API
-    let providers_api = client.providers()?;
-
-    // Example 1: List all available providers
-    let all_providers = providers_api.list().await?;
-    println!("Found {} providers", all_providers.len());
-    
-    for provider in &all_providers {
-        println!("{}: {} models", provider.name, provider.model_count);
+    // List all available providers.
+    let all = providers.get_providers().await?;
+    println!("Found {} providers", all.data.len());
+    for provider in &all.data {
+        println!("{} ({})", provider.name, provider.slug);
     }
 
-    // Example 2: Search for specific providers
-    let search_query = ProvidersQuery::new()
-        .with_search("openai")
-        .with_sort(ProviderSort::Name);
-        
-    let search_results = providers_api.search(search_query).await?;
-    println!("Found {} providers matching 'openai'", search_results.len());
-
-    // Example 3: Get provider by name
-    if let Some(openai) = providers_api.get_by_name("OpenAI").await? {
-        println!("OpenAI provider details:");
-        println!("  Models: {}", openai.model_count);
-        println!("  Status: {:?}", openai.status);
-        
-        // Extract domain from provider's first model URL
-        if let Some(first_model) = openai.models.first() {
-            if let Some(domain) = first_model.extract_domain() {
-                println!("  Domain: {}", domain);
-            }
-        }
+    // Look up one provider by name.
+    let openai = providers.get_provider_by_name("OpenAI").await?;
+    println!("OpenAI slug: {}", openai.slug);
+    if let Some(domain) = openai.privacy_policy_domain() {
+        println!("Privacy policy domain: {}", domain);
     }
 
-    // Example 4: Get providers with specific capabilities
-    let capability_query = ProvidersQuery::new()
-        .with_capability("chat");
-        
-    let chat_providers = providers_api.query(capability_query).await?;
-    println!("{} providers support chat", chat_providers.len());
+    // Providers with a privacy policy / terms of service / status page.
+    let with_privacy = providers.get_providers_with_privacy_policy().await?;
+    println!("{} providers publish a privacy policy", with_privacy.len());
 
     Ok(())
 }
@@ -545,68 +484,34 @@ async fn main() -> Result<()> {
 
 #### Enhanced Models API Example
 
-```rust
-use openrouter_api::{OpenRouterClient, utils, Result};
-use openrouter_api::types::models::{ModelsQuery, ModelSort, ModelArchitecture};
+```rust,no_run
+use openrouter_api::{OpenRouterClient, Result};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Load API key from environment
-    let api_key = utils::load_api_key_from_env()?;
-    
-    // Build the client
-    let client = OpenRouterClient::new()
-        .with_base_url("https://openrouter.ai/api/v1/")?
-        .with_api_key(api_key)?;
+    let client = OpenRouterClient::from_env()?;
+    let models = client.models()?;
 
-    // Get the models API
-    let models_api = client.models()?;
+    // List all available models.
+    let all = models.list_models(None).await?;
+    println!("Found {} models", all.data.len());
 
-    // Example 1: List all available models
-    let all_models = models_api.list().await?;
-    println!("Found {} models", all_models.len());
+    // Filter client-side by id prefix and context length.
+    let gpt4: Vec<_> = all
+        .data
+        .iter()
+        .filter(|m| m.id.as_str().starts_with("openai/gpt-4"))
+        .filter(|m| m.context_length >= 32_000)
+        .collect();
+    println!("{} GPT-4 models with 32k+ context", gpt4.len());
 
-    // Example 2: Search for models with specific capabilities
-    let search_query = ModelsQuery::new()
-        .with_search("gpt-4")
-        .with_capability("chat")
-        .with_sort(ModelSort::Name);
-        
-    let search_results = models_api.search(search_query).await?;
-    println!("Found {} GPT-4 models with chat capability", search_results.len());
-
-    // Example 3: Filter by architecture
-    let architecture_query = ModelsQuery::new()
-        .with_architecture(ModelArchitecture::Transformer);
-        
-    let transformer_models = models_api.query(architecture_query).await?;
-    println!("Found {} transformer models", transformer_models.len());
-
-    // Example 4: Get models by provider
-    let openai_models = models_api.get_by_provider("OpenAI").await?;
-    println!("OpenAI has {} models", openai_models.len());
-
-    // Example 5: Filter by context length
-    let context_query = ModelsQuery::new()
-        .with_min_context_length(32000)
-        .with_max_context_length(128000);
-        
-    let high_context_models = models_api.query(context_query).await?;
-    println!("Found {} models with 32k-128k context", high_context_models.len());
-
-    // Example 6: Get free models
-    let free_models = models_api.get_free_models().await?;
-    println!("Found {} free models", free_models.len());
-
-    // Example 7: Get model details
-    if let Some(gpt4) = models_api.get_by_id("openai/gpt-4").await? {
-        println!("GPT-4 Details:");
-        println!("  Name: {}", gpt4.name);
-        println!("  Context Length: {}", gpt4.context_length);
-        println!("  Pricing: ${}/1M tokens", gpt4.pricing.prompt);
-        
-        if let Some(description) = gpt4.description {
-            println!("  Description: {}", description);
+    // Inspect one model.
+    if let Some(model) = all.data.iter().find(|m| m.id.as_str() == "openai/gpt-4o") {
+        println!("Name: {}", model.name);
+        println!("Context length: {}", model.context_length);
+        println!("Prompt price: ${}/token", model.pricing.prompt_price());
+        if let Some(description) = &model.description {
+            println!("Description: {}", description);
         }
     }
 
@@ -620,31 +525,31 @@ The library includes a client implementation for the [Model Context Protocol](ht
 
 Key features of the MCP client include:
 
-- **JSON-RPC Communication:** Implements the JSON-RPC 2.0 protocol for MCP
-- **Resource Access:** Retrieve resources from MCP servers
-- **Tool Invocation:** Call tools provided by MCP servers
-- **Prompt Execution:** Execute prompts on MCP servers
+- **JSON-RPC Communication:** JSON-RPC 2.0 over the Streamable HTTP transport (JSON or SSE responses)
+- **Spec Method Names:** `initialize`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, `prompts/list`, `prompts/get`
+- **Session Handling:** `Mcp-Session-Id` and `MCP-Protocol-Version` headers after `initialize`
 - **Server Capabilities:** Discover and leverage server capabilities
-- **Proper Authentication:** Handle initialization and authentication flows
+- **Transport Security:** HTTPS enforced for remote servers (localhost exempt)
 
-```rust
-// Create an MCP client connected to a server
-let client = MCPClient::new("https://mcp-server.example.com/mcp")?;
+```rust,no_run
+use openrouter_api::mcp_types::{ClientCapabilities, Implementation};
+use openrouter_api::{MCPClient, Result};
 
-// Initialize with client capabilities
-let server_capabilities = client.initialize(ClientCapabilities {
-    protocolVersion: "2025-03-26".to_string(),
-    supportsSampling: Some(true),
-}).await?;
+#[tokio::main]
+async fn main() -> Result<()> {
+    let client = MCPClient::new("https://mcp-server.example.com/mcp")?;
+    let init = client
+        .initialize(Implementation::new("my-app", "1.0.0"), ClientCapabilities::default())
+        .await?;
+    println!("Server: {}", init.server_info.name);
 
-// Access resources from the server
-let resource = client.get_resource(GetResourceParams {
-    id: "some-resource-id".to_string(),
-    parameters: None,
-}).await?;
+    let read = client.read_resource("file:///some-resource").await?;
+    println!("{} content item(s)", read.contents.len());
+    Ok(())
+}
 ```
 
-See the [Model Context Protocol specification](https://spec.modelcontextprotocol.io/specification/2025-03-26/) for more details.
+See the [Model Context Protocol specification](https://modelcontextprotocol.io/specification/2025-06-18) for more details. Server-initiated requests (sampling, elicitation) are not supported; use the official [`rmcp`](https://crates.io/crates/rmcp) SDK if you need them.
 
 ## Plugins
 
@@ -760,17 +665,17 @@ This is a production-ready library with comprehensive functionality:
 - **Security:** Secure API key handling with memory zeroing and error redaction
 - **Chat Completions:** Full OpenRouter chat API support with streaming
 - **Text Completions:** Traditional text completion endpoint
-- **Web Search:** Integrated web search capabilities
+- **Web Search:** Via the `web` plugin on chat requests (standalone endpoint deprecated)
 - **Tool Calling:** Function calling with validation
 - **Structured Outputs:** JSON Schema validation
 - **Provider Preferences:** Model routing and fallback configuration
-- **Analytics API:** Comprehensive activity data retrieval with filtering and pagination
+- **Analytics API:** Activity grouped by endpoint for the last 30 UTC days, with date/key/workspace filters
 - **Guardrails Management API:** CRUD plus key/member assignment workflows for management API keys
 - **Providers API:** Provider information management with search and filtering
 - **Enhanced Models API:** Advanced model discovery with filtering, sorting, and search
 - **Credits API:** Account credit and usage tracking
 - **Generation API:** Generation metadata and cost tracking
-- **Model Context Protocol:** Complete MCP client implementation
+- **Model Context Protocol:** MCP client over Streamable HTTP (tools, resources, prompts)
 - **Plugins:** Response Healing, context compression, web search, and file parser with typed constructors
 - **Plugin Config:** Supports explicit `enabled` flags and flattened plugin-specific config payloads
 - **Reasoning Config:** Extended thinking effort, summary, and token budget controls
@@ -780,7 +685,7 @@ This is a production-ready library with comprehensive functionality:
 ### ✅ **Quality Infrastructure (Completed)**
 - **Extensive Test Coverage:** Unit, integration, compile-fail, and doc tests across the crate
 - **Security Auditing:** Automated security vulnerability scanning
-- **CI/CD Pipeline:** GitHub Actions with quality gates
+- **Quality Gates:** `scripts/pre_quality.sh` — formatting, clippy, builds, tests, security audit, docs
 - **Documentation:** Complete API documentation with examples
 - **Developer Experience:** Contributing guidelines, issue templates, PR templates
 - **Error Handling Standardization:** Enterprise-grade retry logic across all endpoints
@@ -790,7 +695,7 @@ This is a production-ready library with comprehensive functionality:
 - **Flexible Configuration:** Timeout, retry, and header management
 - **Error Handling:** Comprehensive error types with context and automatic retries
 - **Memory Safety:** Automatic sensitive data cleanup
-- **Advanced Filtering:** Sophisticated query builders for analytics, providers, and models
+- **Filtering:** Spec-shaped activity filters; provider and model lookup helpers
 - **Convenience Methods:** Helper methods for common operations like domain extraction
 - **Production Reliability:** Exponential backoff with jitter, rate limit handling, and consistent retry behavior
 - **Retry-After Support:** Respects server-provided retry guidance (headers) for rate limiting
@@ -816,7 +721,7 @@ Distributed under either the MIT license or the Apache License, Version 2.0. See
 
 _**License:** MIT / Apache‑2.0 — see [CHANGELOG.md](CHANGELOG.md) for the latest released version._
 
-The `openrouter_api` crate is a comprehensive client for interacting with the [OpenRouter API](https://openrouter.ai/docs) and [Model Context Protocol](https://modelcontextprotocol.io/) servers. It provides strongly‑typed endpoints for chat completions, text completions, web search, and MCP connections. The crate is built using asynchronous Rust and leverages advanced patterns for safe and flexible API usage.
+The `openrouter_api` crate is a comprehensive client for interacting with the [OpenRouter API](https://openrouter.ai/docs) and [Model Context Protocol](https://modelcontextprotocol.io/) servers. It provides strongly‑typed endpoints for chat completions, text completions, and MCP connections. The crate is built using asynchronous Rust and leverages advanced patterns for safe and flexible API usage.
 
 ---
 
@@ -829,7 +734,6 @@ The `openrouter_api` crate is a comprehensive client for interacting with the [O
 - [API Endpoints](#api-endpoints)
   - [Chat Completions](#chat-completions)
   - [Text Completions](#text-completions)
-  - [Web Search](#web-search)
   - [Tool Calling & Structured Output](#tool-calling--structured-output)
   - [Model Context Protocol](#model-context-protocol)
 - [Error Handling](#error-handling)
@@ -874,14 +778,17 @@ The crate is organized into several modules:
 
 ## Client Setup & Type‑State Pattern
 
-```rust
+```rust,no_run
+# use openrouter_api::OpenRouterClient;
+# use std::time::Duration;
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
 // Quick setup (recommended for most use cases)
 let client = OpenRouterClient::from_env()?;
 
 // Production setup with optimized settings
 let client = OpenRouterClient::production(
     "sk-or-v1-...",
-    "My App", 
+    "My App",
     "https://myapp.com"
 )?;
 
@@ -891,13 +798,21 @@ let client = OpenRouterClient::new()
     .with_timeout(Duration::from_secs(30))
     .with_http_referer("https://your-app.com/")
     .with_api_key(std::env::var("OPENROUTER_API_KEY")?)?;
+# let _ = client;
+# Ok(())
+# }
 ```
 
 ## API Endpoints
 
 ### Chat Completions
 
-```rust
+```rust,no_run
+# use openrouter_api::OpenRouterClient;
+# use openrouter_api::types::chat::{ChatCompletionRequest, ChatRole, Message};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let client = OpenRouterClient::from_api_key("sk-or-v1-...")?;
 // Basic chat completion
 let response = client.chat()?.chat_completion(
     ChatCompletionRequest {
@@ -906,13 +821,22 @@ let response = client.chat()?.chat_completion(
         ..Default::default()
     }
 ).await?;
+# let _ = response;
+# Ok(())
+# }
 ```
 
 ### Tool Calling
 
-```rust
+```rust,no_run
+# use openrouter_api::OpenRouterClient;
+# use openrouter_api::models::tool::{FunctionDescription, Tool};
+# use openrouter_api::types::chat::{ChatCompletionRequest, ChatRole, Message};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let client = OpenRouterClient::from_api_key("sk-or-v1-...")?;
 // Define a function tool
-let weather_tool = Tool::Function { 
+let weather_tool = Tool::Function {
     function: FunctionDescription {
         name: "get_weather".to_string(),
         description: Some("Get weather information for a location".to_string()),
@@ -926,6 +850,7 @@ let weather_tool = Tool::Function {
             },
             "required": ["location"]
         }),
+        strict: None,
     }
 };
 
@@ -938,25 +863,32 @@ let response = client.chat()?.chat_completion(
         ..Default::default()
     }
 ).await?;
+# let _ = response;
+# Ok(())
+# }
 ```
 
 ### Model Context Protocol
 
-```rust
+```rust,no_run
+# use openrouter_api::mcp_types::{ClientCapabilities, Implementation};
+# use openrouter_api::{MCPClient, Result};
+# #[tokio::main]
+# async fn main() -> Result<()> {
 // Create an MCP client
 let mcp_client = MCPClient::new("https://mcp-server.example.com/mcp")?;
 
-// Initialize with client capabilities
-let server_capabilities = mcp_client.initialize(ClientCapabilities {
-    protocolVersion: MCP_PROTOCOL_VERSION.to_string(),
-    supportsSampling: Some(true),
-}).await?;
+// Initialize (protocol version and capabilities are negotiated)
+let init = mcp_client
+    .initialize(Implementation::new("my-app", "1.0.0"), ClientCapabilities::default())
+    .await?;
+println!("Server: {}", init.server_info.name);
 
 // Access a resource from the MCP server
-let resource = mcp_client.get_resource(GetResourceParams {
-    id: "document-123".to_string(),
-    parameters: None,
-}).await?;
+let read = mcp_client.read_resource("file:///document-123").await?;
+println!("{} content item(s)", read.contents.len());
+# Ok(())
+# }
 ```
 
 ## Error Handling
@@ -971,10 +903,12 @@ All API endpoints automatically retry failed requests with:
 - **Smart Status Codes:** Retries on rate limiting (429) and server errors (500, 502, 503, 504)
 - **Configurable Limits:** Customizable maximum retries and backoff settings
 
-```rust
-use openrouter_api::{client::RetryConfig, OpenRouterClient};
-use std::time::Duration;
-
+```rust,no_run
+# use openrouter_api::{client::RetryConfig, OpenRouterClient};
+# use openrouter_api::types::chat::{ChatCompletionRequest, ChatRole, Message};
+# use std::time::Duration;
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
 // Custom retry configuration. `RetryConfig::default()` is a sensible base;
 // apply only the fields you want to override.
 let retry = RetryConfig {
@@ -984,6 +918,9 @@ let retry = RetryConfig {
     retry_on_status_codes: vec![429, 500, 502, 503, 504],
     total_timeout: Duration::from_secs(120),
     max_retry_interval: Duration::from_secs(30),
+    // Timed-out POSTs are not retried by default (duplicate-billing risk).
+    retry_post_timeouts: false,
+    ..Default::default()
 };
 
 // Retry config is set on the NoAuth state, BEFORE the final transition to
@@ -992,20 +929,38 @@ let retry = RetryConfig {
 // Result. (If you just want defaults, `OpenRouterClient::from_env()?` returns
 // a Ready client directly — but it cannot be re-configured afterwards.)
 let client = OpenRouterClient::new()
-    .with_base_url("https://openrouter.ai/api/v1")?
+    .with_base_url("https://openrouter.ai/api/v1/")?
     .with_retry_config(retry)
     .with_api_key(std::env::var("OPENROUTER_API_KEY")?)?;
 
 // Automatic retries happen transparently
+let request = ChatCompletionRequest {
+    model: "openai/gpt-4o".to_string(),
+    messages: vec![Message::text(ChatRole::User, "Hello")],
+    ..Default::default()
+};
 let response = client.chat()?.chat_completion(request).await?;
+# let _ = response;
+# Ok(())
+# }
 ```
 
 ### Error Types
 
-```rust
+```rust,no_run
+# use openrouter_api::{Error, OpenRouterClient};
+# use openrouter_api::types::chat::{ChatCompletionRequest, ChatRole, Message};
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let client = OpenRouterClient::from_api_key("sk-or-v1-...")?;
+# let request = ChatCompletionRequest {
+#     model: "openai/gpt-4o".to_string(),
+#     messages: vec![Message::text(ChatRole::User, "Hello")],
+#     ..Default::default()
+# };
 match client.chat()?.chat_completion(request).await {
     Ok(response) => {
-        println!("Success: {}", response.choices[0].message.content);
+        println!("Success: {:?}", response.choices[0].message.content);
     },
     Err(e) => match e {
         Error::ApiError { code, message, .. } => {
@@ -1013,11 +968,9 @@ match client.chat()?.chat_completion(request).await {
         },
         Error::RateLimitExceeded(msg) => {
             eprintln!("Rate limit exceeded: {}", msg);
-            // Automatic retry with exponential backoff
         },
         Error::HttpError(ref err) if err.is_timeout() => {
             eprintln!("Request timed out!");
-            // Automatic retry with exponential backoff
         },
         Error::ConfigError(msg) => {
             eprintln!("Configuration error: {}", msg);
@@ -1028,19 +981,21 @@ match client.chat()?.chat_completion(request).await {
         _ => eprintln!("Other error: {:?}", e),
     }
 }
+# Ok(())
+# }
 ```
 
 ### Retry Behavior
 
 The library automatically handles:
-- **Network Timeouts:** Retries with increasing delays
-- **Rate Limiting:** Respects HTTP 429 with exponential backoff
+- **Network Timeouts:** GET timeouts retry with increasing delays. Timed-out POST requests are **not** retried by default (they may already have been processed and billed); opt in with `RetryConfig::retry_post_timeouts`. Connection failures retry for any method.
+- **Rate Limiting:** Respects HTTP 429. `Retry-After` is honored exactly — never shortened. If it exceeds `max_retry_interval`, the response is returned instead of retrying early.
 - **Server Errors:** Retries 5xx errors to handle temporary failures
 - **Connection Issues:** Retries connection failures and DNS errors
 
 All retry attempts are logged with operation context for debugging:
 
-```
+```text
 Retrying chat_completion request (1/3) after 625 ms (base: 500 ms, jitter: 25.00%) due to status code 429
 Retrying chat_completion request (2/3) after 1250 ms (base: 1000 ms, jitter: 25.00%) due to status code 429
 ```
@@ -1054,10 +1009,10 @@ Retrying chat_completion request (2/3) after 1250 ms (base: 1000 ms, jitter: 25.
    Adjust retry settings based on your application's needs. Retry config is
    set on the `NoAuth` state, before the final `with_api_key` transition to
    `Ready` (once `Ready`, the client is immutable):
-   ```rust
-   use openrouter_api::OpenRouterClient;
-   use std::env;
-
+   ```rust,no_run
+   # use openrouter_api::OpenRouterClient;
+   # use std::env;
+   # fn main() -> Result<(), Box<dyn std::error::Error>> {
    // with_retries(max_retries, initial_backoff_ms); returns Self (no `?`)
    let client = OpenRouterClient::new()
        .skip_url_configuration()        // -> NoAuth
@@ -1069,6 +1024,9 @@ Retrying chat_completion request (2/3) after 1250 ms (base: 1000 ms, jitter: 25.
        .skip_url_configuration()
        .without_retries()
        .with_api_key(env::var("OPENROUTER_API_KEY")?)?;
+   # let _ = client;
+   # Ok(())
+   # }
    ```
 
 3. **Set Appropriate Timeouts & Headers:**
@@ -1089,6 +1047,6 @@ Retrying chat_completion request (2/3) after 1250 ms (base: 1000 ms, jitter: 25.
 ## Additional Resources
 
 - [OpenRouter API Documentation](https://openrouter.ai/docs)
-- [Model Context Protocol Specification](https://modelcontextprotocol.io/specification/2025-03-26/)
+- [Model Context Protocol Specification](https://modelcontextprotocol.io/specification/2025-06-18)
 
 ---

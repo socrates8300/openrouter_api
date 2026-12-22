@@ -148,6 +148,7 @@ mod tests {
             retry_on_status_codes: vec![429, 500],
             total_timeout: Duration::from_secs(120),
             max_retry_interval: Duration::from_secs(30),
+            retry_post_timeouts: false,
         };
 
         let client = OpenRouterClient::<Unconfigured>::new()
@@ -241,11 +242,11 @@ mod tests {
         let headers = config.build_headers().unwrap();
         assert!(headers.get("authorization").is_some());
         assert!(headers.get("content-type").is_some());
-        assert!(headers.get("referer").is_some());
+        assert!(headers.get("http-referer").is_some());
         assert!(headers.get("x-title").is_some());
         assert!(headers.get("x-user-id").is_some());
 
-        assert_eq!(headers.get("referer").unwrap(), "https://myapp.com");
+        assert_eq!(headers.get("http-referer").unwrap(), "https://myapp.com");
         assert_eq!(headers.get("x-title").unwrap(), "My App");
         assert_eq!(headers.get("x-user-id").unwrap(), "user123");
     }

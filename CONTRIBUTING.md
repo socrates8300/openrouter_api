@@ -14,7 +14,16 @@ Thank you for your interest in contributing to the OpenRouter API Rust client li
 
 ### Prerequisites
 
-- Rust 1.85 or later (the MSRV, declared via `rust-version` in `Cargo.toml` and checked by the `msrv` CI job)
+- Rust 1.85 or later (the MSRV, declared via `rust-version` in `Cargo.toml`)
+- To check the MSRV locally, re-resolve with the fallback resolver so
+  dev-dependencies stay on MSRV-compatible versions, then check. The
+  committed lockfile targets stable, so restore it afterwards:
+  ```bash
+  cp Cargo.lock /tmp/Cargo.lock.stable
+  CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +1.85.0 update
+  CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +1.85.0 check
+  cp /tmp/Cargo.lock.stable Cargo.lock
+  ```
 - `cargo` package manager
 - Git
 
@@ -24,7 +33,7 @@ The following tools are not strictly required to build, but the
 maintenance review and `pre_quality.sh` rely on them:
 
 ```bash
-# Security advisories (used by pre_quality.sh and ci.yml security-audit job)
+# Security advisories (used by pre_quality.sh)
 cargo install cargo-audit --locked
 
 # Dependency drift report (used during monthly maintenance review)
